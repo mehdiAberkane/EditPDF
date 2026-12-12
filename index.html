@@ -1,0 +1,360 @@
+<!doctype html>
+<html lang="fr">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>EditPDF — Éditeur PDF léger</title>
+    <link rel="stylesheet" href="/src/styles.css" />
+  </head>
+  <body>
+    <div id="app" class="app-shell">
+      <!-- Barre d'outils principale -->
+      <header class="toolbar">
+        <div class="toolbar-group">
+          <div class="brand">
+            <span class="brand-badge">PDF</span>
+            <span class="brand-title">EditPDF</span>
+          </div>
+          <button id="btn-open" class="btn btn-primary" title="Ouvrir un fichier PDF (Ctrl+O)">
+            Ouvrir
+          </button>
+          <button id="btn-save" class="btn" disabled title="Enregistrer (Ctrl+S)">
+            Enregistrer
+          </button>
+          <button id="btn-save-as" class="btn" disabled title="Enregistrer sous…">
+            Enregistrer sous…
+          </button>
+          <span class="divider"></span>
+          <button id="btn-merge" class="btn" title="Fusionner plusieurs fichiers PDF">
+            🔗 Fusionner
+          </button>
+          <button id="btn-extract" class="btn" disabled title="Extraire des pages ou découper le PDF en plusieurs fichiers">
+            ✂️ Extraire
+          </button>
+          <span class="divider"></span>
+          <button id="btn-undo" class="btn btn-icon" disabled title="Annuler (Ctrl+Z)">↶</button>
+          <button id="btn-redo" class="btn btn-icon" disabled title="Rétablir (Ctrl+Y)">↷</button>
+        </div>
+
+        <div class="toolbar-group mode-switcher" role="group" aria-label="Mode d'édition">
+          <button id="mode-edit-text" class="btn btn-mode active" data-mode="edit-text" title="Cliquer sur un texte existant pour le modifier">
+            ✏️ Texte
+          </button>
+          <button id="mode-add-text" class="btn btn-mode" data-mode="add-text" title="Cliquer sur la page pour ajouter un nouveau bloc de texte">
+            ➕ Ajouter
+          </button>
+          <button id="mode-forms" class="btn btn-mode" data-mode="forms" title="Remplir les champs de formulaire PDF (AcroForm)">
+            📝 Formulaires
+          </button>
+          <button id="mode-highlight" class="btn btn-mode" data-mode="highlight" title="Cliquer-glisser pour surligner une zone">
+            🖍️ Surligner
+          </button>
+          <button id="mode-draw" class="btn btn-mode" data-mode="draw" title="Dessiner à main levée sur la page">
+            🖊️ Dessiner
+          </button>
+          <span class="divider"></span>
+          <button id="btn-insert-image" class="btn" disabled title="Insérer une image (PNG, JPG, WebP) sur la page">
+            🖼️ Image
+          </button>
+          <button id="btn-open-signature" class="btn" disabled title="Dessiner et insérer une signature manuscrite">
+            ✍️ Signer
+          </button>
+          <input id="image-file-input" type="file" accept="image/png,image/jpeg,image/webp" class="hidden" />
+        </div>
+
+        <div class="toolbar-group">
+          <button id="btn-zoom-out" class="btn btn-icon" disabled title="Zoom arrière">−</button>
+          <span id="zoom-label" class="zoom-label">100 %</span>
+          <button id="btn-zoom-in" class="btn btn-icon" disabled title="Zoom avant">+</button>
+          <span class="divider"></span>
+          <button id="btn-prev-page" class="btn btn-icon" disabled title="Page précédente">◀</button>
+          <span id="page-indicator" class="page-indicator">0 / 0</span>
+          <button id="btn-next-page" class="btn btn-icon" disabled title="Page suivante">▶</button>
+        </div>
+      </header>
+
+      <!-- Espace de travail principal -->
+      <div class="workspace">
+        <!-- Panneau gauche : vignettes de pages -->
+        <aside class="sidebar-left">
+          <div class="panel-header">
+            <span>Pages</span>
+            <span id="pages-count-badge" class="badge">0</span>
+          </div>
+          <div id="thumbnails-list" class="thumbnails-list">
+            <div class="empty-hint">Aucun document ouvert</div>
+          </div>
+        </aside>
+
+        <!-- Zone centrale : rendu PDF + calques interactifs -->
+        <main id="viewer-container" class="viewer-container">
+          <div id="empty-state" class="empty-state">
+            <div class="empty-card">
+              <div class="empty-icon">📄</div>
+              <h1>Bienvenue dans EditPDF</h1>
+              <p>
+                Éditeur PDF natif et léger pour Windows : modifiez directement le texte existant,
+                remplissez vos formulaires PDF et réorganisez vos pages.
+              </p>
+              <button id="btn-open-hero" class="btn btn-primary btn-lg">
+                Ouvrir un fichier PDF
+              </button>
+            </div>
+          </div>
+
+          <div id="page-stage" class="page-stage hidden">
+            <div id="page-wrapper" class="page-wrapper">
+              <canvas id="pdf-canvas" class="pdf-canvas"></canvas>
+              <div id="highlight-layer" class="overlay-layer highlight-layer"></div>
+              <svg id="drawing-layer" class="overlay-layer drawing-layer"></svg>
+              <div id="image-layer" class="overlay-layer image-layer"></div>
+              <div id="text-hit-layer" class="overlay-layer text-hit-layer"></div>
+              <div id="text-edits-layer" class="overlay-layer text-edits-layer"></div>
+              <div id="form-layer" class="overlay-layer form-layer"></div>
+            </div>
+          </div>
+        </main>
+
+        <!-- Panneau droit : inspecteur (modifs / formulaires / document) -->
+        <aside class="sidebar-right">
+          <div class="tabs">
+            <button class="tab active" data-tab="edits">Éditions <span id="edits-count" class="badge">0</span></button>
+            <button class="tab" data-tab="forms">Champs <span id="forms-count" class="badge">0</span></button>
+            <button class="tab" data-tab="meta">Document</button>
+          </div>
+
+          <!-- Onglet Éditions -->
+          <section id="tab-edits" class="tab-panel active">
+            <div id="annotation-tools-box" class="inspector-box hidden">
+              <div class="inspector-title">Options d'annotation</div>
+              <div class="field-row">
+                <label class="field-label">
+                  Couleur
+                  <input id="ann-color" type="color" value="#fde047" />
+                </label>
+                <label class="field-label" id="ann-width-wrap">
+                  Épaisseur (pt)
+                  <input id="ann-stroke-width" type="number" min="0.5" max="24" step="0.5" value="2.5" />
+                </label>
+                <label class="field-label" id="ann-opacity-wrap">
+                  Opacité
+                  <input id="ann-opacity" type="number" min="0.1" max="0.9" step="0.05" value="0.38" />
+                </label>
+              </div>
+            </div>
+
+            <div id="selected-edit-inspector" class="inspector-box hidden">
+              <div class="inspector-title">Bloc sélectionné</div>
+              <label class="field-label">
+                Texte
+                <textarea id="insp-text" rows="3"></textarea>
+              </label>
+              <div class="field-row">
+                <label class="field-label">
+                  Taille (pt)
+                  <input id="insp-size" type="number" min="4" max="120" step="0.5" value="12" />
+                </label>
+                <label class="field-label">
+                  Couleur
+                  <input id="insp-color" type="color" value="#111827" />
+                </label>
+                <label class="field-label" id="insp-bg-wrap">
+                  Masque fond
+                  <input id="insp-bg" type="color" value="#ffffff" />
+                </label>
+              </div>
+              <div class="inspector-actions">
+                <button id="btn-delete-edit" class="btn btn-danger btn-sm">Supprimer ce bloc</button>
+              </div>
+            </div>
+
+            <div class="section-subtitle">
+              <span>Modifications en attente</span>
+              <button id="btn-clear-edits" class="btn-link" disabled>Tout annuler</button>
+            </div>
+            <div id="edits-list" class="items-list">
+              <div class="empty-hint">
+                Cliquez sur n'importe quel texte de la page pour l'éditer directement.
+              </div>
+            </div>
+          </section>
+
+          <!-- Onglet Formulaires -->
+          <section id="tab-forms" class="tab-panel">
+            <div id="forms-list" class="items-list">
+              <div class="empty-hint">Aucun champ de formulaire détecté dans ce PDF.</div>
+            </div>
+          </section>
+
+          <!-- Onglet Document / Métadonnées / Sécurité -->
+          <section id="tab-meta" class="tab-panel">
+            <div class="inspector-box">
+              <div class="inspector-title">Informations & Optimisation</div>
+              <div class="doc-stats">
+                <span>Taille : <strong id="doc-size">—</strong></span>
+                <span id="doc-lock-badge" class="badge">🔓 Non protégé</span>
+              </div>
+              <label class="checkbox-label">
+                <input id="opt-compress" type="checkbox" checked />
+                Compresser les flux PDF
+              </label>
+              <label class="checkbox-label">
+                <input id="opt-optimize" type="checkbox" />
+                Optimiser la structure (nettoyer objets inutilisés)
+              </label>
+              <label class="checkbox-label">
+                <input id="opt-backup" type="checkbox" checked />
+                Copie de sauvegarde (.bak.pdf) avant écrasement
+              </label>
+            </div>
+
+            <div class="inspector-box">
+              <div class="section-subtitle">
+                <span>Métadonnées PDF</span>
+                <button id="btn-clear-meta" class="btn-link" type="button" title="Supprime tout le dictionnaire Info (Creator, Producer, dates...) et le flux XMP">Tout vider (Info + XMP)</button>
+              </div>
+              <div class="meta-form">
+                <label class="field-label">
+                  Titre
+                  <input id="meta-title" type="text" placeholder="Titre du document" />
+                </label>
+                <label class="field-label">
+                  Auteur
+                  <input id="meta-author" type="text" placeholder="Auteur" />
+                </label>
+                <label class="field-label">
+                  Sujet
+                  <input id="meta-subject" type="text" placeholder="Sujet" />
+                </label>
+                <label class="field-label">
+                  Mots-clés
+                  <input id="meta-keywords" type="text" placeholder="mot1, mot2" />
+                </label>
+              </div>
+            </div>
+
+            <div class="inspector-box">
+              <div class="inspector-title">Sécurité & Mot de passe (AES-256)</div>
+              <label class="field-label">
+                Action à l'enregistrement
+                <select id="sec-mode">
+                  <option value="keep">Conserver l'état actuel</option>
+                  <option value="protect">Protéger par mot de passe (AES-256)</option>
+                  <option value="remove">Retirer la protection par mot de passe</option>
+                </select>
+              </label>
+
+              <div id="sec-protect-fields" class="meta-form hidden">
+                <label class="field-label">
+                  Mot de passe d'ouverture (utilisateur)
+                  <input id="sec-user-pwd" type="password" placeholder="Requis pour ouvrir le PDF" autocomplete="new-password" />
+                </label>
+                <div id="sec-pwd-strength" class="pwd-strength hidden"></div>
+                <label class="field-label">
+                  Mot de passe propriétaire (optionnel)
+                  <input id="sec-owner-pwd" type="password" placeholder="Pour verrouiller les permissions" autocomplete="new-password" />
+                </label>
+                <p class="sec-hint">
+                  Sans mot de passe propriétaire distinct, le mot de passe d'ouverture permet aussi de lever les restrictions. Note : les permissions PDF sont indicatives et ne remplacent pas un vrai contrôle d'accès.
+                </p>
+                <div class="perms-group">
+                  <label class="checkbox-label">
+                    <input id="perm-print" type="checkbox" checked />
+                    Autoriser l'impression
+                  </label>
+                  <label class="checkbox-label">
+                    <input id="perm-copy" type="checkbox" checked />
+                    Autoriser la copie de texte
+                  </label>
+                  <label class="checkbox-label">
+                    <input id="perm-modify" type="checkbox" />
+                    Autoriser la modification
+                  </label>
+                  <label class="checkbox-label">
+                    <input id="perm-annotate" type="checkbox" checked />
+                    Autoriser annotations / formulaires
+                  </label>
+                </div>
+              </div>
+            </div>
+          </section>
+        </aside>
+      </div>
+
+      <!-- Bandeau d'avertissement (ex. masquage visuel en repli) -->
+      <div id="warning-banner" class="warning-banner hidden" role="alert">
+        <span id="warning-banner-text"></span>
+        <button id="warning-banner-close" class="btn-link" type="button">Fermer</button>
+      </div>
+
+      <!-- Barre d'état -->
+      <footer class="statusbar">
+        <span id="status-file">Prêt</span>
+        <span id="status-message" class="status-message">Mode : Édition de texte existant</span>
+      </footer>
+    </div>
+
+    <!-- Modale de déverrouillage PDF protégé -->
+    <div id="password-modal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="pwd-modal-title">
+      <div class="modal-card">
+        <h2 id="pwd-modal-title">PDF protégé par mot de passe</h2>
+        <p id="pwd-modal-desc" class="modal-desc">
+          Saisissez le mot de passe pour ouvrir ce document.
+        </p>
+        <input id="pwd-modal-input" type="password" class="modal-input" placeholder="Mot de passe" autocomplete="current-password" />
+        <div id="pwd-modal-error" class="modal-error hidden"></div>
+        <div class="modal-actions">
+          <button id="pwd-modal-cancel" class="btn" type="button">Annuler</button>
+          <button id="pwd-modal-submit" class="btn btn-primary" type="button">Déverrouiller</button>
+        </div>
+      </div>
+    </div>
+
+    <!-- Modale Pad de signature manuscrite -->
+    <div id="signature-modal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="sig-modal-title">
+      <div class="modal-card modal-signature">
+        <h2 id="sig-modal-title">✍️ Dessiner votre signature</h2>
+        <p class="modal-desc">
+          Signez ci-dessous avec la souris ou le stylet. Le fond est automatiquement transparent.
+        </p>
+        <div class="sig-controls">
+          <label class="sig-color-opt"><input type="radio" name="sig-color" value="#111827" checked /> Noir</label>
+          <label class="sig-color-opt"><input type="radio" name="sig-color" value="#1d4ed8" /> Bleu</label>
+          <label class="sig-color-opt"><input type="radio" name="sig-color" value="#b91c1c" /> Rouge</label>
+          <button id="sig-clear" class="btn btn-sm" type="button" style="margin-left:auto">Effacer</button>
+        </div>
+        <canvas id="sig-canvas" class="sig-canvas" width="440" height="170"></canvas>
+        <div class="modal-actions">
+          <button id="sig-cancel" class="btn" type="button">Annuler</button>
+          <button id="sig-insert" class="btn btn-primary" type="button">Insérer sur la page</button>
+        </div>
+      </div>
+    </div>
+
+    <!-- Modale Extraction / Découpage -->
+    <div id="extract-modal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="extract-modal-title">
+      <div class="modal-card">
+        <h2 id="extract-modal-title">✂️ Extraire / découper des pages</h2>
+        <p id="extract-modal-desc" class="modal-desc">
+          Pages à extraire, dans l'ordre souhaité (ex : <code>1-3, 5, 8-</code>).
+        </p>
+        <input id="extract-ranges" type="text" class="modal-input" placeholder="1-3, 5" />
+        <label class="checkbox-label">
+          <input type="radio" name="extract-mode" value="single" checked />
+          Un seul fichier PDF avec ces pages
+        </label>
+        <label class="checkbox-label">
+          <input type="radio" name="extract-mode" value="split" />
+          Un fichier par page (choisir un dossier)
+        </label>
+        <div id="extract-modal-error" class="modal-error hidden"></div>
+        <div class="modal-actions">
+          <button id="extract-cancel" class="btn" type="button">Annuler</button>
+          <button id="extract-submit" class="btn btn-primary" type="button">Extraire</button>
+        </div>
+      </div>
+    </div>
+
+    <script type="module" src="/src/main.ts"></script>
+  </body>
+</html>

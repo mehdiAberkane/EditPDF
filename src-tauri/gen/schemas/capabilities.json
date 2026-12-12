@@ -1,0 +1,1 @@
+{"default":{"identifier":"default","description":"Permissions minimales pour EditPDF (dialogues gérés côté Rust)","local":true,"windows":["main"],"permissions":["core:default"]}}
