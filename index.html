@@ -52,42 +52,82 @@
           <button id="mode-draw" class="btn btn-mode" data-mode="draw" title="Dessiner à main levée sur la page">
             🖊️ Dessiner
           </button>
+          <button id="mode-redact" class="btn btn-mode" data-mode="redact" title="Caviarder définitivement une zone (suppression réelle du texte sous-jacent)">
+            ⬛ Caviarder
+          </button>
           <span class="divider"></span>
           <button id="btn-insert-image" class="btn" disabled title="Insérer une image (PNG, JPG, WebP) sur la page">
             🖼️ Image
           </button>
-          <button id="btn-open-signature" class="btn" disabled title="Dessiner et insérer une signature manuscrite">
+          <button id="btn-open-signature" class="btn" disabled title="Dessiner ou choisir une signature manuscrite">
             ✍️ Signer
+          </button>
+          <button id="btn-open-stamp" class="btn" disabled title="Poser un tampon (Payé, Approuvé, Date…) ou une forme (✓, ✗, cadre, flèche)">
+            🔖 Tampons
           </button>
           <input id="image-file-input" type="file" accept="image/png,image/jpeg,image/webp" class="hidden" />
         </div>
 
         <div class="toolbar-group">
-          <button id="btn-zoom-out" class="btn btn-icon" disabled title="Zoom arrière">−</button>
-          <span id="zoom-label" class="zoom-label">100 %</span>
-          <button id="btn-zoom-in" class="btn btn-icon" disabled title="Zoom avant">+</button>
+          <button id="btn-find" class="btn btn-icon" disabled title="Rechercher dans le document (Ctrl+F)">🔍</button>
+          <button id="btn-continuous" class="btn btn-icon" disabled title="Basculer entre vue page par page et défilement continu">📜</button>
           <span class="divider"></span>
-          <button id="btn-prev-page" class="btn btn-icon" disabled title="Page précédente">◀</button>
-          <span id="page-indicator" class="page-indicator">0 / 0</span>
-          <button id="btn-next-page" class="btn btn-icon" disabled title="Page suivante">▶</button>
+          <button id="btn-zoom-out" class="btn btn-icon" disabled title="Zoom arrière (Ctrl+-)">−</button>
+          <input id="zoom-input" class="zoom-input" type="number" min="25" max="300" step="5" value="125" disabled title="Pourcentage de zoom (Entrée pour appliquer)" />
+          <span class="zoom-pct">%</span>
+          <button id="btn-zoom-in" class="btn btn-icon" disabled title="Zoom avant (Ctrl++)">+</button>
+          <button id="btn-fit-width" class="btn btn-icon" disabled title="Ajuster à la largeur">↔</button>
+          <button id="btn-fit-page" class="btn btn-icon" disabled title="Ajuster à la page entière">⤢</button>
+          <span class="divider"></span>
+          <button id="btn-prev-page" class="btn btn-icon" disabled title="Page précédente (PgPréc)">◀</button>
+          <input id="page-input" class="page-input" type="number" min="1" value="0" disabled title="Aller à la page" />
+          <span id="page-indicator" class="page-indicator">/ 0</span>
+          <button id="btn-next-page" class="btn btn-icon" disabled title="Page suivante (PgSuiv)">▶</button>
         </div>
       </header>
 
       <!-- Espace de travail principal -->
       <div class="workspace">
-        <!-- Panneau gauche : vignettes de pages -->
+        <!-- Panneau gauche : vignettes de pages & signets -->
         <aside class="sidebar-left">
-          <div class="panel-header">
-            <span>Pages</span>
-            <span id="pages-count-badge" class="badge">0</span>
+          <div class="panel-header left-tabs">
+            <button id="left-tab-pages" class="left-tab active" type="button">
+              Pages <span id="pages-count-badge" class="badge">0</span>
+            </button>
+            <button id="left-tab-outline" class="left-tab" type="button">
+              Signets <span id="outline-count-badge" class="badge">0</span>
+            </button>
+          </div>
+          <div id="pages-toolbar" class="pages-toolbar hidden">
+            <button id="btn-pages-rot-left" class="btn btn-icon btn-xs" type="button" title="Pivoter -90° (sélection ou page courante)">↶</button>
+            <button id="btn-pages-rot-right" class="btn btn-icon btn-xs" type="button" title="Pivoter +90° (sélection ou page courante)">↷</button>
+            <button id="btn-pages-del-sel" class="btn btn-icon btn-xs" type="button" title="Supprimer les pages sélectionnées">🗑️</button>
+            <button id="btn-pages-blank" class="btn btn-icon btn-xs" type="button" title="Insérer une page blanche après la page courante">📄+</button>
+            <button id="btn-pages-dup" class="btn btn-icon btn-xs" type="button" title="Dupliquer la page courante">⧉</button>
+            <button id="btn-pages-img" class="btn btn-icon btn-xs" type="button" title="Insérer une image en tant que nouvelle page">🖼+</button>
+            <button id="btn-pages-pdf" class="btn btn-icon btn-xs" type="button" title="Insérer des pages d'un autre PDF">📑+</button>
+            <button id="btn-pages-tools" class="btn btn-icon btn-xs" type="button" title="Recadrer, A4/Lettre, numérotation, en-tête, filigrane">⚙️</button>
+            <button id="btn-pages-sorter" class="btn btn-icon btn-xs" type="button" title="Vue trieuse en grille">▦</button>
+            <input id="page-image-input" type="file" accept="image/png,image/jpeg,image/webp" class="hidden" />
           </div>
           <div id="thumbnails-list" class="thumbnails-list">
             <div class="empty-hint">Aucun document ouvert</div>
+          </div>
+          <div id="outline-list" class="outline-list hidden">
+            <div class="empty-hint">Aucun signet dans ce document</div>
           </div>
         </aside>
 
         <!-- Zone centrale : rendu PDF + calques interactifs -->
         <main id="viewer-container" class="viewer-container">
+          <!-- Barre de recherche Ctrl+F -->
+          <div id="find-bar" class="find-bar hidden" role="search">
+            <input id="find-input" type="text" placeholder="Rechercher dans le PDF…" />
+            <span id="find-count" class="find-count">0 / 0</span>
+            <button id="find-prev" class="btn btn-icon btn-sm" type="button" title="Occurrence précédente (Maj+Entrée)">▲</button>
+            <button id="find-next" class="btn btn-icon btn-sm" type="button" title="Occurrence suivante (Entrée)">▼</button>
+            <button id="find-close" class="btn btn-icon btn-sm" type="button" title="Fermer (Échap)">✕</button>
+          </div>
           <div id="empty-state" class="empty-state">
             <div class="empty-card">
               <div class="empty-icon">📄</div>
@@ -99,13 +139,23 @@
               <button id="btn-open-hero" class="btn btn-primary btn-lg">
                 Ouvrir un fichier PDF
               </button>
+              <p class="empty-drop-hint">ou glissez-déposez un ou plusieurs fichiers PDF ici</p>
+              <div id="recent-files-box" class="recent-files-box hidden">
+                <div class="recent-header">
+                  <span>Fichiers récents</span>
+                  <button id="btn-clear-recents" class="btn-link" type="button">Effacer</button>
+                </div>
+                <div id="recent-files-list" class="recent-files-list"></div>
+              </div>
             </div>
           </div>
 
           <div id="page-stage" class="page-stage hidden">
             <div id="page-wrapper" class="page-wrapper">
               <canvas id="pdf-canvas" class="pdf-canvas"></canvas>
+              <div id="search-layer" class="overlay-layer search-layer"></div>
               <div id="highlight-layer" class="overlay-layer highlight-layer"></div>
+              <div id="redaction-layer" class="overlay-layer redaction-layer"></div>
               <svg id="drawing-layer" class="overlay-layer drawing-layer"></svg>
               <div id="image-layer" class="overlay-layer image-layer"></div>
               <div id="text-hit-layer" class="overlay-layer text-hit-layer"></div>
@@ -113,6 +163,7 @@
               <div id="form-layer" class="overlay-layer form-layer"></div>
             </div>
           </div>
+          <div id="continuous-stage" class="continuous-stage hidden"></div>
         </main>
 
         <!-- Panneau droit : inspecteur (modifs / formulaires / document) -->
@@ -143,16 +194,65 @@
               </div>
             </div>
 
+            <div id="redaction-tools-box" class="inspector-box hidden">
+              <div class="inspector-title">Caviardage irréversible</div>
+              <p class="sec-hint">
+                Tracez un rectangle sur la page ou recherchez un motif pour supprimer définitivement le texte sous-jacent à l'enregistrement.
+              </p>
+              <div class="field-row">
+                <label class="field-label">
+                  Couleur du bandeau
+                  <input id="redact-color" type="color" value="#000000" />
+                </label>
+              </div>
+              <div class="field-row">
+                <label class="field-label">
+                  Rechercher &amp; caviarder (page courante)
+                  <input id="redact-search-input" type="text" placeholder="Mot ou motif (ex: confidentiel)" />
+                </label>
+              </div>
+              <div class="redact-presets">
+                <button id="btn-redact-search" class="btn btn-sm btn-primary" type="button">Marquer les occurrences</button>
+                <button class="btn btn-sm btn-redact-preset" data-preset="email" type="button">E-mails</button>
+                <button class="btn btn-sm btn-redact-preset" data-preset="phone" type="button">Téléphones</button>
+                <button class="btn btn-sm btn-redact-preset" data-preset="iban" type="button">IBAN</button>
+              </div>
+            </div>
+
             <div id="selected-edit-inspector" class="inspector-box hidden">
               <div class="inspector-title">Bloc sélectionné</div>
               <label class="field-label">
                 Texte
                 <textarea id="insp-text" rows="3"></textarea>
               </label>
+              <div id="insp-encoding-warn" class="encoding-warn hidden">
+                ⚠️ Certains caractères (hors alphabet latin WinAnsi) seront remplacés par « ? » à l'enregistrement.
+              </div>
+              <div class="field-row">
+                <label class="field-label">
+                  Police
+                  <select id="insp-font-family">
+                    <option value="Helvetica">Helvetica (Sans)</option>
+                    <option value="Times">Times (Serif)</option>
+                    <option value="Courier">Courier (Mono)</option>
+                  </select>
+                </label>
+                <label class="field-label insp-style-toggle">
+                  Style
+                  <span class="style-btns">
+                    <button id="insp-bold" class="btn btn-sm" type="button" title="Gras"><strong>G</strong></button>
+                    <button id="insp-italic" class="btn btn-sm" type="button" title="Italique"><em>I</em></button>
+                  </span>
+                </label>
+              </div>
               <div class="field-row">
                 <label class="field-label">
                   Taille (pt)
                   <input id="insp-size" type="number" min="4" max="120" step="0.5" value="12" />
+                </label>
+                <label class="field-label">
+                  Angle (°)
+                  <input id="insp-angle" type="number" min="-180" max="180" step="1" value="0" />
                 </label>
                 <label class="field-label">
                   Couleur
@@ -206,6 +306,20 @@
                 <input id="opt-backup" type="checkbox" checked />
                 Copie de sauvegarde (.bak.pdf) avant écrasement
               </label>
+              <label class="checkbox-label" title="Supprime métadonnées Info/XMP, pièces jointes, signets, actions JavaScript et objets orphelins">
+                <input id="opt-sanitize" type="checkbox" />
+                Nettoyer le document (métadonnées, pièces jointes, JS)
+              </label>
+              <label class="field-label" style="margin-top:8px">
+                Qualité des images à l'enregistrement
+                <select id="opt-image-preset">
+                  <option value="lossless" selected>Sans perte (par défaut — aucune dégradation)</option>
+                  <option value="print">Impression (300 ppp, JPEG haute qualité)</option>
+                  <option value="email">E-mail (150 ppp, équilibré)</option>
+                  <option value="screen">Écran (96 ppp, taille minimale)</option>
+                </select>
+              </label>
+              <div id="opt-size-estimate" class="sec-hint"></div>
             </div>
 
             <div class="inspector-box">
@@ -294,6 +408,71 @@
       </footer>
     </div>
 
+    <!-- Modale Outils de pages (EDI-30 : recadrage, A4/Lettre, en-tête/pied/filigrane) -->
+    <div id="page-tools-modal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="pt-modal-title">
+      <div class="modal-card modal-wide">
+        <h2 id="pt-modal-title">Outils de pages</h2>
+        <label class="field-label">
+          Plage de pages (ex: 1-3, 5 ou vide = toutes)
+          <input id="pt-ranges" class="modal-input" type="text" placeholder="Toutes les pages" />
+        </label>
+        <div class="inspector-box">
+          <div class="inspector-title">Recadrage (/CropBox) ou format</div>
+          <div class="field-row">
+            <label class="field-label">
+              Format cible
+              <select id="pt-resize-preset">
+                <option value="">Recadrage manuel (marges)</option>
+                <option value="A4">Redimensionner en A4 (595×842 pt)</option>
+                <option value="Letter">Redimensionner en Letter (612×792 pt)</option>
+              </select>
+            </label>
+          </div>
+          <div class="field-row">
+            <label class="field-label">Gauche (pt)<input id="pt-m-left" type="number" min="0" value="0" /></label>
+            <label class="field-label">Bas (pt)<input id="pt-m-bottom" type="number" min="0" value="0" /></label>
+            <label class="field-label">Droite (pt)<input id="pt-m-right" type="number" min="0" value="0" /></label>
+            <label class="field-label">Haut (pt)<input id="pt-m-top" type="number" min="0" value="0" /></label>
+          </div>
+          <button id="btn-pt-apply-crop" class="btn btn-sm btn-primary" type="button">Appliquer recadrage / format</button>
+        </div>
+        <div class="inspector-box">
+          <div class="inspector-title">Numérotation, en-tête, pied de page &amp; filigrane</div>
+          <label class="field-label">
+            En-tête (supporte {n} et {total})
+            <input id="pt-header" class="modal-input" type="text" placeholder="Ex: Rapport interne" />
+          </label>
+          <label class="field-label">
+            Pied de page
+            <input id="pt-footer" class="modal-input" type="text" placeholder="Ex: Confidentiel" />
+          </label>
+          <label class="field-label">
+            Filigrane diagonal
+            <input id="pt-watermark" class="modal-input" type="text" placeholder="Ex: BROUILLON" />
+          </label>
+          <label class="checkbox-label">
+            <input id="pt-page-numbers" type="checkbox" checked />
+            Ajouter la numérotation (Page n / total)
+          </label>
+          <button id="btn-pt-apply-decor" class="btn btn-sm btn-primary" type="button">Appliquer décorations</button>
+        </div>
+        <div class="modal-actions">
+          <button id="pt-modal-close" class="btn" type="button">Fermer</button>
+        </div>
+      </div>
+    </div>
+
+    <!-- Modale Vue Trieuse grille plein écran (EDI-30) -->
+    <div id="sorter-modal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="sorter-title">
+      <div class="modal-card modal-sorter">
+        <div class="recent-header">
+          <h2 id="sorter-title">Vue trieuse — toutes les pages</h2>
+          <button id="sorter-close" class="btn btn-sm" type="button">Fermer</button>
+        </div>
+        <div id="sorter-grid" class="sorter-grid"></div>
+      </div>
+    </div>
+
     <!-- Modale de déverrouillage PDF protégé -->
     <div id="password-modal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="pwd-modal-title">
       <div class="modal-card">
@@ -317,16 +496,59 @@
         <p class="modal-desc">
           Signez ci-dessous avec la souris ou le stylet. Le fond est automatiquement transparent.
         </p>
+        <p class="pades-notice">
+          ℹ️ Une image de signature manuscrite n'est pas une signature électronique certifiée (PAdES). Vos signatures enregistrées sont chiffrées localement avec Windows DPAPI.
+        </p>
         <div class="sig-controls">
           <label class="sig-color-opt"><input type="radio" name="sig-color" value="#111827" checked /> Noir</label>
           <label class="sig-color-opt"><input type="radio" name="sig-color" value="#1d4ed8" /> Bleu</label>
           <label class="sig-color-opt"><input type="radio" name="sig-color" value="#b91c1c" /> Rouge</label>
+          <button id="sig-import-scan" class="btn btn-sm" type="button" title="Importer une image scannée et retirer le fond blanc">Importer scan</button>
+          <input id="sig-scan-input" type="file" accept="image/png,image/jpeg,image/webp" class="hidden" />
           <button id="sig-clear" class="btn btn-sm" type="button" style="margin-left:auto">Effacer</button>
         </div>
         <canvas id="sig-canvas" class="sig-canvas" width="440" height="170"></canvas>
+        <div class="sig-save-row">
+          <input id="sig-save-name" class="modal-input" type="text" placeholder="Nom (ex: Signature, Paraphe)" />
+          <button id="sig-save-lib" class="btn btn-sm" type="button">💾 Sauvegarder</button>
+          <button id="sig-paraph-all" class="btn btn-sm" type="button" title="Poser ce tracé en bas à droite de toutes les pages">Parapher tout</button>
+        </div>
+        <div id="sig-library-box" class="sig-library-box hidden">
+          <div class="recent-header"><span>Bibliothèque (chiffrée DPAPI)</span></div>
+          <div id="sig-library-list" class="sig-library-list"></div>
+        </div>
         <div class="modal-actions">
           <button id="sig-cancel" class="btn" type="button">Annuler</button>
           <button id="sig-insert" class="btn btn-primary" type="button">Insérer sur la page</button>
+        </div>
+      </div>
+    </div>
+
+    <!-- Modale Tampons & Formes simples (EDI-31) -->
+    <div id="stamp-modal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="stamp-modal-title">
+      <div class="modal-card modal-wide">
+        <h2 id="stamp-modal-title">🔖 Tampons &amp; Formes simples</h2>
+        <div class="stamp-grid">
+          <button class="btn btn-stamp" data-stamp="date" type="button">📅 Date du jour</button>
+          <button class="btn btn-stamp" data-stamp="PAYÉ" data-color="#15803d" type="button">✅ PAYÉ</button>
+          <button class="btn btn-stamp" data-stamp="APPROUVÉ" data-color="#1d4ed8" type="button">👍 APPROUVÉ</button>
+          <button class="btn btn-stamp" data-stamp="COPIE" data-color="#64748b" type="button">📄 COPIE</button>
+          <button class="btn btn-stamp" data-stamp="CONFIDENTIEL" data-color="#b91c1c" type="button">🔒 CONFIDENTIEL</button>
+        </div>
+        <div class="sig-save-row">
+          <input id="stamp-custom-text" class="modal-input" type="text" placeholder="Tampon texte libre…" />
+          <input id="stamp-custom-color" type="color" value="#b91c1c" />
+          <button id="btn-stamp-custom" class="btn btn-sm btn-primary" type="button">Insérer</button>
+        </div>
+        <div class="inspector-title">Formes &amp; coches (formulaires sans champs)</div>
+        <div class="stamp-grid">
+          <button class="btn btn-shape" data-shape="check" type="button">✓ Coché</button>
+          <button class="btn btn-shape" data-shape="cross" type="button">✗ Croix</button>
+          <button class="btn btn-shape" data-shape="rect" type="button">▭ Rectangle</button>
+          <button class="btn btn-shape" data-shape="arrow" type="button">→ Flèche</button>
+        </div>
+        <div class="modal-actions">
+          <button id="stamp-cancel" class="btn" type="button">Fermer</button>
         </div>
       </div>
     </div>

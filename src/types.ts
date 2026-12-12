@@ -65,9 +65,22 @@ export interface TextEditOp {
   original_text: string;
   new_text: string;
   font_size: number;
+  font_family: string;
+  angle_deg: number;
   color_hex: string;
   bg_color_hex: string;
   is_new_text: boolean;
+}
+
+export interface RedactionOp {
+  id: string;
+  page_number: number;
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+  fill_color_hex: string;
+  expected_removed_texts: string[];
 }
 
 export interface FormFieldUpdate {
@@ -143,6 +156,8 @@ export interface SavePdfRequest {
     box_height: number;
     new_text: string;
     font_size: number;
+    font_family: string;
+    angle_deg: number;
     color_hex: string;
     bg_color_hex: string;
     is_new_text: boolean;
@@ -174,13 +189,24 @@ export interface SavePdfRequest {
     alpha_base64: string | null;
     jpeg_base64?: string | null;
   }>;
+  redactions: Array<{
+    page_number: number;
+    x: number;
+    y: number;
+    width: number;
+    height: number;
+    fill_color_hex: string;
+    expected_removed_texts: string[];
+  }>;
   form_updates: FormFieldUpdate[];
   page_ops: PageOperation | null;
   metadata: PdfMetadata | null;
   clear_metadata: boolean;
+  sanitize_document: boolean;
   create_backup: boolean;
   compress: boolean;
   optimize: boolean;
+  image_preset?: "lossless" | "print" | "email" | "screen" | null;
   security: PdfSecurityOptions | null;
 }
 
@@ -204,4 +230,4 @@ export interface ExtractResult {
   output_file_name: string | null;
 }
 
-export type EditorMode = "edit-text" | "add-text" | "forms" | "highlight" | "draw";
+export type EditorMode = "edit-text" | "add-text" | "forms" | "highlight" | "draw" | "redact";

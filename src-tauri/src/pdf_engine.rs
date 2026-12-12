@@ -95,9 +95,34 @@ pub struct TextEditOp {
     pub box_height: f32,
     pub new_text: String,
     pub font_size: f32,
+    #[serde(default = "default_font_family")]
+    pub font_family: String,
+    #[serde(default)]
+    pub angle_deg: f32,
     pub color_hex: String,    // ex: "#111827"
     pub bg_color_hex: String, // ex: "#ffffff"
     pub is_new_text: bool,    // true = ajout de texte libre, false = édition in-place
+}
+
+fn default_font_family() -> String {
+    "Helvetica".to_string()
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RedactionOp {
+    pub page_number: u32,
+    pub x: f32,
+    pub y: f32,
+    pub width: f32,
+    pub height: f32,
+    #[serde(default = "default_redaction_color")]
+    pub fill_color_hex: String,
+    #[serde(default)]
+    pub expected_removed_texts: Vec<String>,
+}
+
+fn default_redaction_color() -> String {
+    "#000000".to_string()
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -176,16 +201,32 @@ pub struct SavePdfRequest {
     pub drawings: Vec<DrawingOp>,
     #[serde(default)]
     pub images: Vec<ImageOp>,
+    #[serde(default)]
+    pub redactions: Vec<RedactionOp>,
     pub form_updates: Vec<FormFieldUpdate>,
     pub page_ops: Option<PageOperation>,
     pub metadata: Option<PdfMetadata>,
     #[serde(default)]
     pub clear_metadata: bool,
     #[serde(default)]
+    pub sanitize_document: bool,
+    #[serde(default)]
     pub create_backup: bool,
     pub compress: bool,
     pub optimize: bool,
+    #[serde(default)]
+    pub image_preset: Option<String>, // None/"lossless" | "print" (300dpi) | "email" (150dpi) | "screen" (96dpi)
     pub security: Option<PdfSecurityOptions>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct CompressionEstimate {
+    pub current_bytes: u64,
+    pub image_count: u32,
+    pub images_total_bytes: u64,
+    pub estimated_print: u64,
+    pub estimated_email: u64,
+    pub estimated_screen: u64,
 }
 
 #[cfg_attr(not(test), allow(dead_code))]
@@ -457,6 +498,243 @@ fn write_metadata(doc: &mut Document, meta: &PdfMetadata) {
 /// Supprime intégralement le dictionnaire `/Info` (Title, Author, Creator, Producer, dates...)
 /// ainsi que le flux XMP `/Metadata` du catalogue. Les objets devenus orphelins sont ensuite
 /// purgés par `doc.prune_objects()`.
+/// Supprime les métadonnées (Info + XMP), pièces jointes, JavaScript, actions automatiques et signets.
+fn sanitize_pdf_document(doc: &mut Document) {
+    clear_all_metadata(doc);
+    if let Ok(cat_id) = doc.trailer.get(b"Root").and_then(|o| o.as_reference()) {
+        let names_ref = doc
+            .get_object(cat_id)
+            .ok()
+            .and_then(|o| o.as_dict().ok())
+            .and_then(|d| d.get(b"Names").ok())
+            .and_then(|o| o.as_reference().ok());
+
+        if let Some(nid) = names_ref {
+            if let Ok(Object::Dictionary(nd)) = doc.get_object_mut(nid) {
+                nd.remove(b"EmbeddedFiles");
+                nd.remove(b"JavaScript");
+            }
+        }
+        if let Ok(Object::Dictionary(cat_dict)) = doc.get_object_mut(cat_id) {
+            cat_dict.remove(b"OpenAction");
+            cat_dict.remove(b"AA");
+            cat_dict.remove(b"Outlines");
+            if let Ok(Object::Dictionary(nd)) = cat_dict.get_mut(b"Names") {
+                nd.remove(b"EmbeddedFiles");
+                nd.remove(b"JavaScript");
+            }
+        }
+    }
+}
+
+fn canonical_standard_font(name: &str) -> (&'static str, &'static str) {
+    match name {
+        "Helvetica-Bold" => ("Helvetica-Bold", "F_EditPDF_HelvB"),
+        "Helvetica-Oblique" => ("Helvetica-Oblique", "F_EditPDF_HelvI"),
+        "Helvetica-BoldOblique" => ("Helvetica-BoldOblique", "F_EditPDF_HelvBI"),
+        "Times-Roman" => ("Times-Roman", "F_EditPDF_Times"),
+        "Times-Bold" => ("Times-Bold", "F_EditPDF_TimesB"),
+        "Times-Italic" => ("Times-Italic", "F_EditPDF_TimesI"),
+        "Times-BoldItalic" => ("Times-BoldItalic", "F_EditPDF_TimesBI"),
+        "Courier" => ("Courier", "F_EditPDF_Cour"),
+        "Courier-Bold" => ("Courier-Bold", "F_EditPDF_CourB"),
+        "Courier-Oblique" => ("Courier-Oblique", "F_EditPDF_CourI"),
+        "Courier-BoldOblique" => ("Courier-BoldOblique", "F_EditPDF_CourBI"),
+        _ => ("Helvetica", "F_EditPDF_Helv"),
+    }
+}
+
+fn has_non_winansi_chars(text: &str) -> bool {
+    text.chars().any(|ch| {
+        if ch == '\n' || ch == '\r' || ch == '\t' {
+            return false;
+        }
+        let encoded = encode_winansi(&ch.to_string());
+        encoded == [b'?'] && ch != '?'
+    })
+}
+
+/// Enregistre une police Type1 standard WinAnsi dans `/Resources -> /Font` de la page.
+fn ensure_standard_font(
+    doc: &mut Document,
+    page_id: ObjectId,
+    font_family: &str,
+) -> Result<&'static str, String> {
+    let (base_font, alias) = canonical_standard_font(font_family);
+    let mut font_dict = Dictionary::new();
+    font_dict.set("Type", Object::Name(b"Font".to_vec()));
+    font_dict.set("Subtype", Object::Name(b"Type1".to_vec()));
+    font_dict.set("BaseFont", Object::Name(base_font.as_bytes().to_vec()));
+    font_dict.set("Encoding", Object::Name(b"WinAnsiEncoding".to_vec()));
+    let font_id = doc.add_object(Object::Dictionary(font_dict));
+    ensure_page_resource_entry(doc, page_id, b"Font", alias, font_id)?;
+    Ok(alias)
+}
+
+/// Applique les caviardages définitifs sur une page : retire les opérateurs texte et annotations
+/// dans les zones caviardées, puis trace un rectangle plein opaque.
+fn apply_redactions_to_page(
+    doc: &mut Document,
+    page_id: ObjectId,
+    redactions: &[&RedactionOp],
+) -> Result<bool, String> {
+    if redactions.is_empty() {
+        return Ok(false);
+    }
+
+    // 1. Convertit chaque zone de caviardage en TextEditOp factice pour retirer les opérateurs texte du flux
+    let synth_edits: Vec<TextEditOp> = redactions
+        .iter()
+        .map(|r| TextEditOp {
+            page_number: r.page_number,
+            x: r.x,
+            y: r.y,
+            box_x: r.x,
+            box_y: r.y,
+            box_width: r.width,
+            box_height: r.height,
+            new_text: String::new(),
+            font_size: 12.0,
+            font_family: "Helvetica".to_string(),
+            angle_deg: 0.0,
+            color_hex: "#000000".to_string(),
+            bg_color_hex: r.fill_color_hex.clone(),
+            is_new_text: false,
+        })
+        .collect();
+    let edit_refs: Vec<&TextEditOp> = synth_edits.iter().collect();
+    let (_, rewritten) = strip_text_operators_in_zones(doc, page_id, &edit_refs);
+
+    // 2. Retire les annotations / widgets AcroForm dont le /Rect intersecte une zone caviardée
+    let mut removed_annot_ids: HashSet<ObjectId> = HashSet::new();
+    let annots_refs: Option<Vec<Object>> = doc
+        .get_object(page_id)
+        .ok()
+        .and_then(|o| o.as_dict().ok())
+        .and_then(|d| d.get(b"Annots").ok())
+        .and_then(|o| match o {
+            Object::Array(a) => Some(a.clone()),
+            Object::Reference(id) => doc.get_object(*id).ok().and_then(|x| x.as_array().ok()).cloned(),
+            _ => None,
+        });
+
+    if let Some(arr) = annots_refs {
+        let mut kept: Vec<Object> = Vec::with_capacity(arr.len());
+        for obj in arr {
+            let intersects = obj
+                .as_reference()
+                .ok()
+                .and_then(|id| {
+                    let rect = doc
+                        .get_object(id)
+                        .ok()
+                        .and_then(|o| o.as_dict().ok())
+                        .and_then(extract_rect)?;
+                    let hit = redactions.iter().any(|r| {
+                        rect[2] >= r.x && rect[0] <= r.x + r.width && rect[3] >= r.y && rect[1] <= r.y + r.height
+                    });
+                    Some((id, hit))
+                });
+            match intersects {
+                Some((id, true)) => {
+                    removed_annot_ids.insert(id);
+                }
+                _ => kept.push(obj),
+            }
+        }
+        if !removed_annot_ids.is_empty() {
+            if let Ok(Object::Dictionary(pd)) = doc.get_object_mut(page_id) {
+                pd.set("Annots", Object::Array(kept));
+            }
+            // Nettoie aussi /AcroForm /Fields des widgets supprimés
+            let remaining_fields: Vec<Object> = acroform_fields(doc)
+                .into_iter()
+                .filter(|o| {
+                    o.as_reference()
+                        .map(|id| !removed_annot_ids.contains(&id))
+                        .unwrap_or(true)
+                })
+                .collect();
+            if let Ok(cat_id) = doc.trailer.get(b"Root").and_then(|o| o.as_reference()) {
+                let af_ref = doc
+                    .get_object(cat_id)
+                    .ok()
+                    .and_then(|o| o.as_dict().ok())
+                    .and_then(|d| d.get(b"AcroForm").ok())
+                    .and_then(|o| o.as_reference().ok());
+                if let Some(af_id) = af_ref {
+                    if let Ok(Object::Dictionary(af)) = doc.get_object_mut(af_id) {
+                        af.set("Fields", Object::Array(remaining_fields));
+                    }
+                } else if let Ok(Object::Dictionary(cat)) = doc.get_object_mut(cat_id) {
+                    if let Ok(Object::Dictionary(af)) = cat.get_mut(b"AcroForm") {
+                        af.set("Fields", Object::Array(remaining_fields));
+                    }
+                }
+            }
+        }
+    }
+
+    // 3. Dessine les rectangles pleins opaques par-dessus les zones caviardées
+    let mut ops: Vec<Operation> = Vec::new();
+    ops.push(Operation::new("q", vec![]));
+    for r in redactions {
+        let (cr, cg, cb) = parse_hex_color(&r.fill_color_hex);
+        ops.push(Operation::new(
+            "rg",
+            vec![
+                Object::Real(cr as f64),
+                Object::Real(cg as f64),
+                Object::Real(cb as f64),
+            ],
+        ));
+        ops.push(Operation::new(
+            "re",
+            vec![
+                Object::Real(r.x as f64),
+                Object::Real(r.y as f64),
+                Object::Real(r.width as f64),
+                Object::Real(r.height as f64),
+            ],
+        ));
+        ops.push(Operation::new("f", vec![]));
+    }
+    ops.push(Operation::new("Q", vec![]));
+
+    let overlay_bytes = Content { operations: ops }
+        .encode()
+        .map_err(|e| format!("Erreur d'encodage du flux de caviardage: {e}"))?;
+    let prefix_id = doc.add_object(Object::Stream(Stream::new(Dictionary::new(), b"q\n".to_vec())));
+    let suffix_id = doc.add_object(Object::Stream(Stream::new(Dictionary::new(), b"\nQ\n".to_vec())));
+    let overlay_id = doc.add_object(Object::Stream(Stream::new(Dictionary::new(), overlay_bytes)));
+
+    let existing_contents = doc
+        .get_object(page_id)
+        .and_then(|o| o.as_dict())
+        .ok()
+        .and_then(|d| d.get(b"Contents").ok().cloned());
+    let mut new_contents: Vec<Object> = Vec::new();
+    match existing_contents {
+        Some(Object::Reference(cid)) => {
+            new_contents.push(Object::Reference(prefix_id));
+            new_contents.push(Object::Reference(cid));
+            new_contents.push(Object::Reference(suffix_id));
+        }
+        Some(Object::Array(arr)) => {
+            new_contents.push(Object::Reference(prefix_id));
+            new_contents.extend(arr);
+            new_contents.push(Object::Reference(suffix_id));
+        }
+        _ => {}
+    }
+    new_contents.push(Object::Reference(overlay_id));
+    if let Ok(Object::Dictionary(page_dict)) = doc.get_object_mut(page_id) {
+        page_dict.set("Contents", Object::Array(new_contents));
+    }
+
+    Ok(rewritten || !removed_annot_ids.is_empty())
+}
+
 fn clear_all_metadata(doc: &mut Document) {
     doc.trailer.remove(b"Info");
     if let Ok(cat_id) = doc.trailer.get(b"Root").and_then(|o| o.as_reference()) {
@@ -726,6 +1004,7 @@ fn extract_form_fields(doc: &Document) -> Vec<FormFieldInfo> {
 }
 
 /// Assure qu'une police Helvetica WinAnsi (/F_EditPDF_Helv) existe dans les ressources de la page.
+#[allow(dead_code)]
 fn ensure_edit_font(doc: &mut Document, page_id: ObjectId) -> Result<(), String> {
     let mut font_dict = Dictionary::new();
     font_dict.set("Type", Object::Name(b"Font".to_vec()));
@@ -1020,8 +1299,7 @@ fn apply_text_edits_to_page(
     let (stripped, stream_rewritten) = strip_text_operators_in_zones(doc, page_id, edits);
     let mut warnings: Vec<String> = Vec::new();
     let mut fallback_count = 0usize;
-
-    ensure_edit_font(doc, page_id)?;
+    let mut non_winansi_count = 0usize;
 
     let mut ops: Vec<Operation> = Vec::new();
     ops.push(Operation::new("q", vec![]));
@@ -1055,11 +1333,18 @@ fn apply_text_edits_to_page(
             ops.push(Operation::new("Q", vec![]));
         }
 
-        // 2. Écriture du nouveau texte (support multi-lignes)
+        // 2. Écriture du nouveau texte (police standard choisie + orientation conservée)
         if !edit.new_text.is_empty() {
+            if has_non_winansi_chars(&edit.new_text) {
+                non_winansi_count += 1;
+            }
+            let font_alias = ensure_standard_font(doc, page_id, &edit.font_family)?;
             let (r, g, b) = parse_hex_color(&edit.color_hex);
             let font_size = (edit.font_size as f64).max(4.0);
             let line_height = font_size * 1.22;
+            let rad = (edit.angle_deg as f64).to_radians();
+            let cos_a = rad.cos();
+            let sin_a = rad.sin();
 
             ops.push(Operation::new("q", vec![]));
             ops.push(Operation::new(
@@ -1074,21 +1359,23 @@ fn apply_text_edits_to_page(
             ops.push(Operation::new(
                 "Tf",
                 vec![
-                    Object::Name(b"F_EditPDF_Helv".to_vec()),
+                    Object::Name(font_alias.as_bytes().to_vec()),
                     Object::Real(font_size),
                 ],
             ));
 
             for (i, line) in edit.new_text.split('\n').enumerate() {
-                let line_y = edit.y as f64 - (i as f64) * line_height;
+                let offset = (i as f64) * line_height;
+                let line_x = edit.x as f64 + offset * sin_a;
+                let line_y = edit.y as f64 - offset * cos_a;
                 ops.push(Operation::new(
                     "Tm",
                     vec![
-                        Object::Real(1.0),
-                        Object::Real(0.0),
-                        Object::Real(0.0),
-                        Object::Real(1.0),
-                        Object::Real(edit.x as f64),
+                        Object::Real(cos_a),
+                        Object::Real(sin_a),
+                        Object::Real(-sin_a),
+                        Object::Real(cos_a),
+                        Object::Real(line_x),
                         Object::Real(line_y),
                     ],
                 ));
@@ -1106,6 +1393,11 @@ fn apply_text_edits_to_page(
     if fallback_count > 0 {
         warnings.push(format!(
             "Page {page_num} : {fallback_count} modification(s) ont utilisé un masquage visuel en repli (texte hors flux direct) ; l'ancien texte peut subsister dans le fichier."
+        ));
+    }
+    if non_winansi_count > 0 {
+        warnings.push(format!(
+            "Page {page_num} : {non_winansi_count} bloc(s) de texte contiennent des caractères hors Windows-1252 qui ont été remplacés par « ? »."
         ));
     }
 
@@ -1994,7 +2286,23 @@ pub fn save_document_from_session(
 
     apply_form_updates(&mut doc, &req.form_updates);
 
-    if req.clear_metadata {
+    // 2b. Applique les caviardages définitifs (retrait texte + annotations + rectangle plein)
+    let mut red_by_page: HashMap<u32, Vec<&RedactionOp>> = HashMap::new();
+    for r in &req.redactions {
+        red_by_page.entry(r.page_number).or_default().push(r);
+    }
+    for (page_num, reds) in red_by_page {
+        if let Some(&page_id) = pages.get(&page_num) {
+            if apply_redactions_to_page(&mut doc, page_id, &reds)? {
+                needs_prune = true;
+            }
+        }
+    }
+
+    if req.sanitize_document {
+        sanitize_pdf_document(&mut doc);
+        needs_prune = true;
+    } else if req.clear_metadata {
         clear_all_metadata(&mut doc);
         needs_prune = true;
     } else if let Some(meta) = &req.metadata {
@@ -2011,6 +2319,17 @@ pub fn save_document_from_session(
     if needs_prune {
         doc.prune_objects();
         doc.renumber_objects();
+    }
+    if req.optimize {
+        deduplicate_image_xobjects(&mut doc);
+    }
+    if let Some(preset) = req.image_preset.as_deref() {
+        if matches!(preset, "print" | "email" | "screen") {
+            let reencoded = optimize_embedded_images(&mut doc, preset);
+            if reencoded > 0 {
+                deduplicate_image_xobjects(&mut doc);
+            }
+        }
     }
     // Ne recompresse tout le document que sur demande explicite d'optimisation ou de compression
     if req.optimize || req.compress {
@@ -2075,6 +2394,29 @@ pub fn save_document_from_session(
     let new_file_size = fs::metadata(&req.output_path)
         .map(|m| m.len())
         .unwrap_or(display_bytes.len() as u64);
+
+    // Contrôle post-caviardage : vérifie qu'aucun texte censé être caviardé ne subsiste
+    if !req.redactions.is_empty() {
+        let mut remaining_found = Vec::new();
+        for r in &req.redactions {
+            if r.expected_removed_texts.is_empty() {
+                continue;
+            }
+            if let Ok(txt) = plain_doc.extract_text(&[r.page_number]) {
+                for needle in &r.expected_removed_texts {
+                    if !needle.trim().is_empty() && txt.contains(needle.as_str()) {
+                        remaining_found.push(format!("page {} (« {} »)", r.page_number, needle));
+                    }
+                }
+            }
+        }
+        if !remaining_found.is_empty() {
+            warnings.push(format!(
+                "Vérification caviardage : texte potentiellement encore extractible sur {}.",
+                remaining_found.join(", ")
+            ));
+        }
+    }
 
     let summary = DocumentMetaSummary {
         file_name: file_name_of(&req.output_path),
@@ -2254,8 +2596,24 @@ pub fn save_pdf_document(req: SavePdfRequest) -> Result<SavePdfResult, String> {
     // 2. Applique les mises à jour de formulaires AcroForm
     apply_form_updates(&mut doc, &req.form_updates);
 
-    // 3. Applique ou efface intégralement les métadonnées (Info + XMP)
-    if req.clear_metadata {
+    // 2b. Applique les caviardages définitifs
+    let mut red_by_page: HashMap<u32, Vec<&RedactionOp>> = HashMap::new();
+    for r in &req.redactions {
+        red_by_page.entry(r.page_number).or_default().push(r);
+    }
+    for (page_num, reds) in red_by_page {
+        if let Some(&page_id) = pages.get(&page_num) {
+            if apply_redactions_to_page(&mut doc, page_id, &reds)? {
+                needs_prune = true;
+            }
+        }
+    }
+
+    // 3. Applique ou efface intégralement les métadonnées (Info + XMP + nettoyage profond)
+    if req.sanitize_document {
+        sanitize_pdf_document(&mut doc);
+        needs_prune = true;
+    } else if req.clear_metadata {
         clear_all_metadata(&mut doc);
         needs_prune = true;
     } else if let Some(meta) = &req.metadata {
@@ -2903,6 +3261,850 @@ pub fn extract_pdf_pages(
     }
 }
 
+// === Outils de pages avancés (EDI-30) ===
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum PageToolAction {
+    InsertBlank {
+        after_page: u32,
+    },
+    Duplicate {
+        page_number: u32,
+    },
+    InsertImagePage {
+        after_page: u32,
+        pixel_width: u32,
+        pixel_height: u32,
+        rgb_base64: String,
+        #[serde(default)]
+        jpeg_base64: Option<String>,
+    },
+    InsertPdfPages {
+        after_page: u32,
+        source_path: String,
+        #[serde(default)]
+        source_password: Option<String>,
+        ranges: String,
+    },
+    CropOrResize {
+        ranges: String,
+        margin_left: f32,
+        margin_bottom: f32,
+        margin_right: f32,
+        margin_top: f32,
+        resize_preset: String,
+    },
+    DecoratePages {
+        ranges: String,
+        header: String,
+        footer: String,
+        watermark: String,
+        page_numbers: bool,
+    },
+}
+
+fn page_media_box(doc: &Document, page_id: ObjectId) -> [f64; 4] {
+    let mut cur = Some(page_id);
+    let mut depth = 0;
+    while let Some(id) = cur {
+        if depth > 16 {
+            break;
+        }
+        depth += 1;
+        let Ok(dict) = doc.get_object(id).and_then(|o| o.as_dict()) else {
+            break;
+        };
+        if let Ok(arr) = dict.get(b"MediaBox").and_then(|o| o.as_array()) {
+            if arr.len() >= 4 {
+                let n = |o: &Object| match o {
+                    Object::Real(v) => *v,
+                    Object::Integer(v) => *v as f64,
+                    _ => 0.0,
+                };
+                return [n(&arr[0]), n(&arr[1]), n(&arr[2]), n(&arr[3])];
+            }
+        }
+        cur = dict.get(b"Parent").and_then(|o| o.as_reference()).ok();
+    }
+    [0.0, 0.0, 595.0, 842.0]
+}
+
+fn flatten_pages_tree_with_order(doc: &mut Document, ordered_page_ids: Vec<ObjectId>) -> Result<(), String> {
+    let pages_root_id = doc
+        .catalog()
+        .map_err(|e| format!("Catalogue PDF invalide: {e}"))?
+        .get(b"Pages")
+        .and_then(|o| o.as_reference())
+        .map_err(|e| format!("Arbre /Pages introuvable: {e}"))?;
+
+    for &pid in &ordered_page_ids {
+        if let Ok(Object::Dictionary(d)) = doc.get_object_mut(pid) {
+            d.set("Parent", Object::Reference(pages_root_id));
+        }
+    }
+    if let Ok(Object::Dictionary(root)) = doc.get_object_mut(pages_root_id) {
+        root.set(
+            "Kids",
+            Object::Array(ordered_page_ids.iter().map(|&id| Object::Reference(id)).collect()),
+        );
+        root.set("Count", Object::Integer(ordered_page_ids.len() as i64));
+    }
+    Ok(())
+}
+
+fn ordered_page_ids_of(doc: &Document) -> Vec<ObjectId> {
+    let pages = doc.get_pages();
+    let mut pairs: Vec<(u32, ObjectId)> = pages.into_iter().collect();
+    pairs.sort_by_key(|(num, _)| *num);
+    pairs.into_iter().map(|(_, id)| id).collect()
+}
+
+fn insert_blank_page_in_doc(doc: &mut Document, after_page: u32) -> Result<(), String> {
+    let mut ids = ordered_page_ids_of(doc);
+    let ref_box = if !ids.is_empty() {
+        let idx = (after_page.saturating_sub(1) as usize).min(ids.len() - 1);
+        page_media_box(doc, ids[idx])
+    } else {
+        [0.0, 0.0, 595.0, 842.0]
+    };
+
+    let content_id = doc.add_object(Stream::new(Dictionary::new(), Vec::new()));
+    let mut page_dict = Dictionary::new();
+    page_dict.set("Type", Object::Name(b"Page".to_vec()));
+    page_dict.set(
+        "MediaBox",
+        Object::Array(ref_box.iter().map(|&v| Object::Real(v)).collect()),
+    );
+    page_dict.set("Resources", Object::Dictionary(Dictionary::new()));
+    page_dict.set("Contents", Object::Reference(content_id));
+    let new_page_id = doc.add_object(Object::Dictionary(page_dict));
+
+    let insert_at = (after_page as usize).min(ids.len());
+    ids.insert(insert_at, new_page_id);
+    flatten_pages_tree_with_order(doc, ids)
+}
+
+fn duplicate_page_in_doc(doc: &mut Document, page_number: u32) -> Result<(), String> {
+    let mut ids = ordered_page_ids_of(doc);
+    if page_number == 0 || (page_number as usize) > ids.len() {
+        return Err("Numéro de page invalide pour duplication.".to_string());
+    }
+    let src_id = ids[(page_number - 1) as usize];
+    let mb = page_media_box(doc, src_id);
+    let content_bytes = doc.get_page_content(src_id);
+    let content_id = doc.add_object(Stream::new(Dictionary::new(), content_bytes));
+
+    let mut page_dict = doc
+        .get_object(src_id)
+        .and_then(|o| o.as_dict())
+        .map_err(|e| format!("Page introuvable: {e}"))?
+        .clone();
+    page_dict.set(
+        "MediaBox",
+        Object::Array(mb.iter().map(|&v| Object::Real(v)).collect()),
+    );
+    page_dict.set("Contents", Object::Reference(content_id));
+    page_dict.remove(b"Annots");
+    let dup_id = doc.add_object(Object::Dictionary(page_dict));
+
+    ids.insert(page_number as usize, dup_id);
+    flatten_pages_tree_with_order(doc, ids)
+}
+
+fn insert_image_page_in_doc(
+    doc: &mut Document,
+    after_page: u32,
+    pixel_width: u32,
+    pixel_height: u32,
+    rgb_base64: &str,
+    jpeg_base64: Option<&str>,
+) -> Result<(), String> {
+    if pixel_width == 0 || pixel_height == 0 {
+        return Err("Dimensions d'image invalides.".to_string());
+    }
+    // Ajuste l'image dans un feuillet A4 (portrait ou paysage)
+    let (page_w, page_h) = if pixel_width > pixel_height {
+        (842.0_f64, 595.0_f64)
+    } else {
+        (595.0_f64, 842.0_f64)
+    };
+    let scale = (page_w / pixel_width as f64).min(page_h / pixel_height as f64);
+    let draw_w = pixel_width as f64 * scale;
+    let draw_h = pixel_height as f64 * scale;
+    let offset_x = (page_w - draw_w) / 2.0;
+    let offset_y = (page_h - draw_h) / 2.0;
+
+    let mut img_dict = Dictionary::new();
+    img_dict.set("Type", Object::Name(b"XObject".to_vec()));
+    img_dict.set("Subtype", Object::Name(b"Image".to_vec()));
+    img_dict.set("Width", Object::Integer(pixel_width as i64));
+    img_dict.set("Height", Object::Integer(pixel_height as i64));
+    img_dict.set("ColorSpace", Object::Name(b"DeviceRGB".to_vec()));
+    img_dict.set("BitsPerComponent", Object::Integer(8));
+
+    let img_stream = if let Some(jb64) = jpeg_base64.filter(|s| !s.is_empty()) {
+        let jbytes = base64::engine::general_purpose::STANDARD
+            .decode(jb64)
+            .map_err(|e| format!("JPEG invalide: {e}"))?;
+        img_dict.set("Filter", Object::Name(b"DCTDecode".to_vec()));
+        Stream::new(img_dict, jbytes)
+    } else {
+        let rgb = base64::engine::general_purpose::STANDARD
+            .decode(rgb_base64)
+            .map_err(|e| format!("Image RGB invalide: {e}"))?;
+        let mut s = Stream::new(img_dict, rgb);
+        let _ = s.compress();
+        s
+    };
+    let img_id = doc.add_object(img_stream);
+
+    let mut xobjs = Dictionary::new();
+    xobjs.set("ImPage", Object::Reference(img_id));
+    let mut resources = Dictionary::new();
+    resources.set("XObject", Object::Dictionary(xobjs));
+
+    let ops = Content {
+        operations: vec![
+            Operation::new("q", vec![]),
+            Operation::new(
+                "cm",
+                vec![
+                    Object::Real(draw_w),
+                    Object::Real(0.0),
+                    Object::Real(0.0),
+                    Object::Real(draw_h),
+                    Object::Real(offset_x),
+                    Object::Real(offset_y),
+                ],
+            ),
+            Operation::new("Do", vec![Object::Name(b"ImPage".to_vec())]),
+            Operation::new("Q", vec![]),
+        ],
+    };
+    let content_id = doc.add_object(Stream::new(
+        Dictionary::new(),
+        ops.encode().map_err(|e| format!("Encodage contenu image: {e}"))?,
+    ));
+
+    let mut page_dict = Dictionary::new();
+    page_dict.set("Type", Object::Name(b"Page".to_vec()));
+    page_dict.set(
+        "MediaBox",
+        Object::Array(vec![
+            Object::Real(0.0),
+            Object::Real(0.0),
+            Object::Real(page_w),
+            Object::Real(page_h),
+        ]),
+    );
+    page_dict.set("Resources", Object::Dictionary(resources));
+    page_dict.set("Contents", Object::Reference(content_id));
+    let new_page_id = doc.add_object(Object::Dictionary(page_dict));
+
+    let mut ids = ordered_page_ids_of(doc);
+    let insert_at = (after_page as usize).min(ids.len());
+    ids.insert(insert_at, new_page_id);
+    flatten_pages_tree_with_order(doc, ids)
+}
+
+fn insert_pdf_pages_in_doc(
+    doc: &mut Document,
+    source_path: &str,
+    source_password: Option<&str>,
+    ranges: &str,
+    after_page: u32,
+) -> Result<(), String> {
+    let (src_session, _) = open_document_session(source_path, source_password)?;
+    let src_doc = src_session.doc;
+    let src_total = src_doc.get_pages().len() as u32;
+    let selected_nums = if ranges.trim().is_empty() {
+        (1..=src_total).collect::<Vec<u32>>()
+    } else {
+        parse_page_ranges(ranges, src_total)?
+    };
+    let mut sub = build_extracted_document(&src_doc, &selected_nums)?;
+
+    let mut ids = ordered_page_ids_of(doc);
+    let sub_page_ids = ordered_page_ids_of(&sub);
+
+    // Renumérote les objets du sous-document au-dessus de doc.max_id
+    doc.max_id = doc.objects.keys().map(|(id, _)| *id).max().unwrap_or(0);
+    sub.renumber_objects_with(doc.max_id + 1);
+    let shift = doc.max_id;
+    let _ = shift;
+    let shifted_sub_pages = ordered_page_ids_of(&sub);
+    let _ = sub_page_ids;
+
+    // Retire Catalog et racine /Pages du sous-document avant import
+    let sub_catalog_id = sub.trailer.get(b"Root").and_then(|o| o.as_reference()).ok();
+    let sub_pages_root = sub
+        .catalog()
+        .ok()
+        .and_then(|c| c.get(b"Pages").and_then(|o| o.as_reference()).ok());
+    for (oid, obj) in sub.objects {
+        if Some(oid) == sub_catalog_id || Some(oid) == sub_pages_root {
+            continue;
+        }
+        doc.objects.insert(oid, obj);
+    }
+    doc.max_id = doc.objects.keys().map(|(id, _)| *id).max().unwrap_or(0);
+
+    let insert_at = (after_page as usize).min(ids.len());
+    for (offset, pid) in shifted_sub_pages.into_iter().enumerate() {
+        ids.insert(insert_at + offset, pid);
+    }
+    flatten_pages_tree_with_order(doc, ids)
+}
+
+fn crop_or_resize_pages_in_doc(
+    doc: &mut Document,
+    ranges: &str,
+    margin_left: f32,
+    margin_bottom: f32,
+    margin_right: f32,
+    margin_top: f32,
+    resize_preset: &str,
+) -> Result<(), String> {
+    let total = doc.get_pages().len() as u32;
+    let targets = if ranges.trim().is_empty() {
+        (1..=total).collect::<Vec<u32>>()
+    } else {
+        parse_page_ranges(ranges, total)?
+    };
+    let pages_map = doc.get_pages();
+    for p in targets {
+        let Some(&pid) = pages_map.get(&p) else {
+            continue;
+        };
+        let mb = page_media_box(doc, pid);
+        if let Ok(Object::Dictionary(d)) = doc.get_object_mut(pid) {
+            match resize_preset {
+                "A4" => {
+                    d.set(
+                        "MediaBox",
+                        Object::Array(vec![
+                            Object::Real(0.0),
+                            Object::Real(0.0),
+                            Object::Real(595.0),
+                            Object::Real(842.0),
+                        ]),
+                    );
+                    d.remove(b"CropBox");
+                }
+                "Letter" => {
+                    d.set(
+                        "MediaBox",
+                        Object::Array(vec![
+                            Object::Real(0.0),
+                            Object::Real(0.0),
+                            Object::Real(612.0),
+                            Object::Real(792.0),
+                        ]),
+                    );
+                    d.remove(b"CropBox");
+                }
+                _ => {
+                    let x0 = mb[0] + (margin_left.max(0.0) as f64);
+                    let y0 = mb[1] + (margin_bottom.max(0.0) as f64);
+                    let x1 = (mb[2] - (margin_right.max(0.0) as f64)).max(x0 + 36.0);
+                    let y1 = (mb[3] - (margin_top.max(0.0) as f64)).max(y0 + 36.0);
+                    d.set(
+                        "CropBox",
+                        Object::Array(vec![
+                            Object::Real(x0),
+                            Object::Real(y0),
+                            Object::Real(x1),
+                            Object::Real(y1),
+                        ]),
+                    );
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn decorate_pages_in_doc(
+    doc: &mut Document,
+    ranges: &str,
+    header: &str,
+    footer: &str,
+    watermark: &str,
+    page_numbers: bool,
+) -> Result<(), String> {
+    let total = doc.get_pages().len() as u32;
+    let targets = if ranges.trim().is_empty() {
+        (1..=total).collect::<Vec<u32>>()
+    } else {
+        parse_page_ranges(ranges, total)?
+    };
+    let pages_map = doc.get_pages();
+
+    for p in targets {
+        let Some(&pid) = pages_map.get(&p) else {
+            continue;
+        };
+        let mb = page_media_box(doc, pid);
+        let w = mb[2] - mb[0];
+        let h = mb[3] - mb[1];
+        let font_alias = ensure_standard_font(doc, pid, "Helvetica")?;
+        let font_bytes = font_alias.as_bytes().to_vec();
+        let wm_gs = if !watermark.trim().is_empty() {
+            let mut gs_dict = Dictionary::new();
+            gs_dict.set("Type", Object::Name(b"ExtGState".to_vec()));
+            gs_dict.set("ca", Object::Real(0.22));
+            gs_dict.set("CA", Object::Real(0.22));
+            let gs_id = doc.add_object(Object::Dictionary(gs_dict));
+            ensure_page_resource_entry(doc, pid, b"ExtGState", "GSWM", gs_id)?;
+            Some(b"GSWM".to_vec())
+        } else {
+            None
+        };
+
+        let mut ops = Vec::new();
+        ops.push(Operation::new("q", vec![]));
+
+        if !header.trim().is_empty() {
+            let text = header
+                .replace("{n}", &p.to_string())
+                .replace("{total}", &total.to_string());
+            let enc = encode_winansi(&text);
+            ops.push(Operation::new("BT", vec![]));
+            ops.push(Operation::new("rg", vec![Object::Real(0.35), Object::Real(0.35), Object::Real(0.4)]));
+            ops.push(Operation::new("Tf", vec![Object::Name(font_bytes.clone()), Object::Real(9.5)]));
+            ops.push(Operation::new(
+                "Tm",
+                vec![
+                    Object::Real(1.0), Object::Real(0.0), Object::Real(0.0), Object::Real(1.0),
+                    Object::Real(mb[0] + 36.0), Object::Real(mb[3] - 24.0),
+                ],
+            ));
+            ops.push(Operation::new("Tj", vec![Object::String(enc, StringFormat::Literal)]));
+            ops.push(Operation::new("ET", vec![]));
+        }
+
+        let footer_str = if page_numbers && !footer.trim().is_empty() {
+            format!("{} — Page {p} / {total}", footer.trim())
+        } else if page_numbers {
+            format!("Page {p} / {total}")
+        } else {
+            footer
+                .replace("{n}", &p.to_string())
+                .replace("{total}", &total.to_string())
+        };
+        if !footer_str.trim().is_empty() {
+            let enc = encode_winansi(&footer_str);
+            ops.push(Operation::new("BT", vec![]));
+            ops.push(Operation::new("rg", vec![Object::Real(0.35), Object::Real(0.35), Object::Real(0.4)]));
+            ops.push(Operation::new("Tf", vec![Object::Name(font_bytes.clone()), Object::Real(9.5)]));
+            ops.push(Operation::new(
+                "Tm",
+                vec![
+                    Object::Real(1.0), Object::Real(0.0), Object::Real(0.0), Object::Real(1.0),
+                    Object::Real(mb[0] + 36.0), Object::Real(mb[1] + 18.0),
+                ],
+            ));
+            ops.push(Operation::new("Tj", vec![Object::String(enc, StringFormat::Literal)]));
+            ops.push(Operation::new("ET", vec![]));
+        }
+
+        if let Some(gs) = wm_gs {
+            let enc = encode_winansi(watermark.trim());
+            let rad = 35.0_f64.to_radians();
+            let c = rad.cos();
+            let s = rad.sin();
+            ops.push(Operation::new("q", vec![]));
+            ops.push(Operation::new("gs", vec![Object::Name(gs)]));
+            ops.push(Operation::new("BT", vec![]));
+            ops.push(Operation::new("rg", vec![Object::Real(0.6), Object::Real(0.1), Object::Real(0.1)]));
+            ops.push(Operation::new("Tf", vec![Object::Name(font_bytes), Object::Real(48.0)]));
+            ops.push(Operation::new(
+                "Tm",
+                vec![
+                    Object::Real(c), Object::Real(s), Object::Real(-s), Object::Real(c),
+                    Object::Real(mb[0] + w * 0.22), Object::Real(mb[1] + h * 0.32),
+                ],
+            ));
+            ops.push(Operation::new("Tj", vec![Object::String(enc, StringFormat::Literal)]));
+            ops.push(Operation::new("ET", vec![]));
+            ops.push(Operation::new("Q", vec![]));
+        }
+
+        ops.push(Operation::new("Q", vec![]));
+        doc.add_to_page_content(pid, Content { operations: ops })
+            .map_err(|e| format!("Ajout décorations page: {e}"))?;
+    }
+    Ok(())
+}
+
+pub fn apply_page_tool_to_session(
+    session: &OpenDocumentSession,
+    action: PageToolAction,
+    file_name: String,
+) -> Result<(OpenDocumentSession, DocumentMetaSummary), String> {
+    let mut doc = session.doc.clone();
+    match action {
+        PageToolAction::InsertBlank { after_page } => insert_blank_page_in_doc(&mut doc, after_page)?,
+        PageToolAction::Duplicate { page_number } => duplicate_page_in_doc(&mut doc, page_number)?,
+        PageToolAction::InsertImagePage {
+            after_page,
+            pixel_width,
+            pixel_height,
+            rgb_base64,
+            jpeg_base64,
+        } => insert_image_page_in_doc(
+            &mut doc,
+            after_page,
+            pixel_width,
+            pixel_height,
+            &rgb_base64,
+            jpeg_base64.as_deref(),
+        )?,
+        PageToolAction::InsertPdfPages {
+            after_page,
+            source_path,
+            source_password,
+            ranges,
+        } => insert_pdf_pages_in_doc(
+            &mut doc,
+            &source_path,
+            source_password.as_deref(),
+            &ranges,
+            after_page,
+        )?,
+        PageToolAction::CropOrResize {
+            ranges,
+            margin_left,
+            margin_bottom,
+            margin_right,
+            margin_top,
+            resize_preset,
+        } => crop_or_resize_pages_in_doc(
+            &mut doc,
+            &ranges,
+            margin_left,
+            margin_bottom,
+            margin_right,
+            margin_top,
+            &resize_preset,
+        )?,
+        PageToolAction::DecoratePages {
+            ranges,
+            header,
+            footer,
+            watermark,
+            page_numbers,
+        } => decorate_pages_in_doc(&mut doc, &ranges, &header, &footer, &watermark, page_numbers)?,
+    }
+
+    let mut display_bytes = Vec::new();
+    doc.save_to(&mut display_bytes)
+        .map_err(|e| format!("Impossible de générer l'aperçu PDF: {e}"))?;
+    let file_size_bytes = display_bytes.len() as u64;
+    let summary = DocumentMetaSummary {
+        file_name,
+        page_count: doc.get_pages().len() as u32,
+        file_size_bytes,
+        is_encrypted: session.was_encrypted,
+        permissions: EncryptionPermissionsInfo::from_permissions(session.orig_permissions),
+        metadata: read_metadata(&doc),
+        form_fields: extract_form_fields(&doc),
+    };
+    let next_session = OpenDocumentSession {
+        doc,
+        was_encrypted: session.was_encrypted,
+        orig_permissions: session.orig_permissions,
+        display_bytes,
+        file_size_bytes,
+    };
+    Ok((next_session, summary))
+}
+
+// === Compression réelle d'images & déduplication (EDI-32) ===
+fn fnv1a_64(data: &[u8]) -> u64 {
+    let mut hash: u64 = 0xcbf29ce484222325;
+    for &b in data {
+        hash ^= b as u64;
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    hash
+}
+
+fn replace_object_refs(obj: &mut Object, map: &HashMap<ObjectId, ObjectId>) {
+    match obj {
+        Object::Reference(id) => {
+            if let Some(&target) = map.get(id) {
+                *id = target;
+            }
+        }
+        Object::Array(arr) => {
+            for item in arr.iter_mut() {
+                replace_object_refs(item, map);
+            }
+        }
+        Object::Dictionary(dict) => {
+            for (_, v) in dict.iter_mut() {
+                replace_object_refs(v, map);
+            }
+        }
+        Object::Stream(stream) => {
+            for (_, v) in stream.dict.iter_mut() {
+                replace_object_refs(v, map);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Déduplique les objets XObject `/Subtype /Image` strictement identiques (même dimensions, espace couleur, filtre et octets).
+pub fn deduplicate_image_xobjects(doc: &mut Document) -> usize {
+    let mut seen: HashMap<(u64, usize, i64, i64), ObjectId> = HashMap::new();
+    let mut replacements: HashMap<ObjectId, ObjectId> = HashMap::new();
+
+    let mut ids: Vec<ObjectId> = doc.objects.keys().copied().collect();
+    ids.sort();
+    for oid in ids {
+        let Some(Object::Stream(s)) = doc.objects.get(&oid) else {
+            continue;
+        };
+        let is_img = s
+            .dict
+            .get(b"Subtype")
+            .and_then(|o| o.as_name())
+            .map(|n| n == b"Image")
+            .unwrap_or(false);
+        if !is_img || s.dict.has(b"SMask") {
+            continue;
+        }
+        let w = s.dict.get(b"Width").and_then(|o| o.as_i64()).unwrap_or(0);
+        let h = s.dict.get(b"Height").and_then(|o| o.as_i64()).unwrap_or(0);
+        let key = (fnv1a_64(&s.content), s.content.len(), w, h);
+        if let Some(&canon) = seen.get(&key) {
+            if let Some(Object::Stream(canon_s)) = doc.objects.get(&canon) {
+                if canon_s.content == s.content && canon_s.dict.get(b"Filter").ok() == s.dict.get(b"Filter").ok() {
+                    replacements.insert(oid, canon);
+                }
+            }
+        } else {
+            seen.insert(key, oid);
+        }
+    }
+
+    if replacements.is_empty() {
+        return 0;
+    }
+    let count = replacements.len();
+    for obj in doc.objects.values_mut() {
+        replace_object_refs(obj, &replacements);
+    }
+    doc.prune_objects();
+    count
+}
+
+fn is_rgb_grayscale(rgb: &[u8]) -> bool {
+    let step = ((rgb.len() / 3) / 1024).max(1) * 3;
+    let mut i = 0;
+    while i + 2 < rgb.len() {
+        let r = rgb[i] as i16;
+        let g = rgb[i + 1] as i16;
+        let b = rgb[i + 2] as i16;
+        if (r - g).abs() > 4 || (r - b).abs() > 4 {
+            return false;
+        }
+        i += step;
+    }
+    true
+}
+
+/// Rééchantillonne et réencode en JPEG en parallèle (rayon) les images embarquées dépassant la résolution cible.
+pub fn optimize_embedded_images(doc: &mut Document, preset: &str) -> usize {
+    use image::codecs::jpeg::JpegEncoder;
+    use image::imageops::FilterType;
+    use image::{DynamicImage, GrayImage, ImageFormat, RgbImage};
+    use rayon::prelude::*;
+
+    let (max_dim, quality): (u32, u8) = match preset {
+        "print" => (2480, 86),
+        "email" => (1240, 74),
+        "screen" => (800, 62),
+        _ => return 0,
+    };
+
+    struct ImgJob {
+        oid: ObjectId,
+        width: u32,
+        height: u32,
+        is_jpeg: bool,
+        is_gray: bool,
+        orig_len: usize,
+        bytes: Vec<u8>,
+    }
+
+    let mut jobs: Vec<ImgJob> = Vec::new();
+    for (&oid, obj) in &doc.objects {
+        let Object::Stream(s) = obj else { continue };
+        let is_img = s
+            .dict
+            .get(b"Subtype")
+            .and_then(|o| o.as_name())
+            .map(|n| n == b"Image")
+            .unwrap_or(false);
+        if !is_img || s.dict.has(b"SMask") || s.dict.has(b"Mask") {
+            continue;
+        }
+        if s.dict.get(b"ImageMask").and_then(|o| o.as_bool()).unwrap_or(false) {
+            continue;
+        }
+        let bpc = s.dict.get(b"BitsPerComponent").and_then(|o| o.as_i64()).unwrap_or(8);
+        if bpc != 8 {
+            continue;
+        }
+        let w = s.dict.get(b"Width").and_then(|o| o.as_i64()).unwrap_or(0) as u32;
+        let h = s.dict.get(b"Height").and_then(|o| o.as_i64()).unwrap_or(0) as u32;
+        if w < 64 || h < 64 || w > 16000 || h > 16000 {
+            continue;
+        }
+        let cs_name = s.dict.get(b"ColorSpace").and_then(|o| o.as_name()).ok();
+        let is_gray = matches!(cs_name, Some(b"DeviceGray"));
+        let is_rgb = matches!(cs_name, Some(b"DeviceRGB"));
+        if !is_gray && !is_rgb {
+            continue;
+        }
+        let filter_name = s.dict.get(b"Filter").and_then(|o| o.as_name()).ok();
+        let is_jpeg = matches!(filter_name, Some(b"DCTDecode"));
+        let is_flate_or_raw = filter_name.is_none() || matches!(filter_name, Some(b"FlateDecode"));
+        if !is_jpeg && !is_flate_or_raw {
+            continue;
+        }
+        let raw_bytes = if is_jpeg {
+            s.content.clone()
+        } else if matches!(filter_name, Some(b"FlateDecode")) {
+            let Ok(dec) = s.decompressed_content() else {
+                continue;
+            };
+            dec
+        } else {
+            s.content.clone()
+        };
+        jobs.push(ImgJob {
+            oid,
+            width: w,
+            height: h,
+            is_jpeg,
+            is_gray,
+            orig_len: s.content.len(),
+            bytes: raw_bytes,
+        });
+    }
+
+    struct ImgResult {
+        oid: ObjectId,
+        new_w: u32,
+        new_h: u32,
+        is_gray: bool,
+        jpeg: Vec<u8>,
+    }
+
+    let results: Vec<ImgResult> = jobs
+        .into_par_iter()
+        .filter_map(|job| {
+            let img: DynamicImage = if job.is_jpeg {
+                image::load_from_memory_with_format(&job.bytes, ImageFormat::Jpeg).ok()?
+            } else if job.is_gray {
+                let g = GrayImage::from_raw(job.width, job.height, job.bytes)?;
+                DynamicImage::ImageLuma8(g)
+            } else {
+                let r = RgbImage::from_raw(job.width, job.height, job.bytes)?;
+                DynamicImage::ImageRgb8(r)
+            };
+
+            let resized = if img.width() > max_dim || img.height() > max_dim {
+                img.resize(max_dim, max_dim, FilterType::Triangle)
+            } else {
+                img
+            };
+            let new_w = resized.width();
+            let new_h = resized.height();
+
+            let mut out_buf = Vec::new();
+            let final_gray = if job.is_gray {
+                true
+            } else {
+                let rgb = resized.to_rgb8();
+                is_rgb_grayscale(rgb.as_raw())
+            };
+
+            if final_gray {
+                let luma = resized.to_luma8();
+                let mut enc = JpegEncoder::new_with_quality(&mut out_buf, quality);
+                enc.encode(luma.as_raw(), new_w, new_h, image::ExtendedColorType::L8).ok()?;
+            } else {
+                let rgb = resized.to_rgb8();
+                let mut enc = JpegEncoder::new_with_quality(&mut out_buf, quality);
+                enc.encode(rgb.as_raw(), new_w, new_h, image::ExtendedColorType::Rgb8).ok()?;
+            }
+
+            // N'applique que si la taille diminue effectivement
+            if out_buf.len() >= job.orig_len {
+                return None;
+            }
+            Some(ImgResult {
+                oid: job.oid,
+                new_w,
+                new_h,
+                is_gray: final_gray,
+                jpeg: out_buf,
+            })
+        })
+        .collect();
+
+    let count = results.len();
+    for res in results {
+        if let Ok(Object::Stream(s)) = doc.get_object_mut(res.oid) {
+            s.dict.set("Width", Object::Integer(res.new_w as i64));
+            s.dict.set("Height", Object::Integer(res.new_h as i64));
+            s.dict.set(
+                "ColorSpace",
+                Object::Name(if res.is_gray { b"DeviceGray".to_vec() } else { b"DeviceRGB".to_vec() }),
+            );
+            s.dict.set("BitsPerComponent", Object::Integer(8));
+            s.dict.set("Filter", Object::Name(b"DCTDecode".to_vec()));
+            s.dict.remove(b"DecodeParms");
+            s.dict.set("Length", Object::Integer(res.jpeg.len() as i64));
+            s.content = res.jpeg;
+        }
+    }
+    count
+}
+
+pub fn estimate_compression_sizes(session: &OpenDocumentSession) -> CompressionEstimate {
+    let mut image_count = 0u32;
+    let mut images_total_bytes = 0u64;
+    for obj in session.doc.objects.values() {
+        let Object::Stream(s) = obj else { continue };
+        let is_img = s
+            .dict
+            .get(b"Subtype")
+            .and_then(|o| o.as_name())
+            .map(|n| n == b"Image")
+            .unwrap_or(false);
+        if is_img {
+            image_count += 1;
+            images_total_bytes += s.content.len() as u64;
+        }
+    }
+    let current = session.file_size_bytes;
+    let non_img = current.saturating_sub(images_total_bytes);
+    CompressionEstimate {
+        current_bytes: current,
+        image_count,
+        images_total_bytes,
+        estimated_print: non_img + (images_total_bytes as f64 * 0.72) as u64,
+        estimated_email: non_img + (images_total_bytes as f64 * 0.42) as u64,
+        estimated_screen: non_img + (images_total_bytes as f64 * 0.22) as u64,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3019,6 +4221,8 @@ mod tests {
                 box_height: 16.0,
                 new_text: "Texte modifié éàç".to_string(),
                 font_size: 14.0,
+                font_family: "Helvetica".to_string(),
+                angle_deg: 0.0,
                 color_hex: "#111827".to_string(),
                 bg_color_hex: "#ffffff".to_string(),
                 is_new_text: false,
@@ -3026,6 +4230,7 @@ mod tests {
             highlights: vec![],
             drawings: vec![],
             images: vec![],
+            redactions: vec![],
             form_updates: vec![FormFieldUpdate {
                 widget_obj_id: None,
                 name: "nom_client".to_string(),
@@ -3042,9 +4247,11 @@ mod tests {
                 keywords: "pdf,rust".to_string(),
             }),
             clear_metadata: false,
+            sanitize_document: false,
             create_backup: false,
             compress: true,
             optimize: false,
+            image_preset: None,
             security: None,
         })
         .expect("save_pdf_document devrait réussir");
@@ -3145,6 +4352,7 @@ mod tests {
             highlights: vec![],
             drawings: vec![],
             images: vec![],
+            redactions: vec![],
             form_updates: vec![],
             page_ops: Some(PageOperation {
                 rotations,
@@ -3153,9 +4361,11 @@ mod tests {
             }),
             metadata: None,
             clear_metadata: false,
+            sanitize_document: false,
             create_backup: false,
             compress: false,
             optimize: false,
+            image_preset: None,
             security: None,
         })
         .expect("Réorganisation + rotation + suppression devrait réussir");
@@ -3202,6 +4412,7 @@ mod tests {
             highlights: vec![],
             drawings: vec![],
             images: vec![],
+            redactions: vec![],
             form_updates: vec![],
             page_ops: None,
             metadata: Some(PdfMetadata {
@@ -3211,9 +4422,11 @@ mod tests {
                 keywords: "aes256".to_string(),
             }),
             clear_metadata: false,
+            sanitize_document: false,
             create_backup: false,
             compress: true,
             optimize: true,
+            image_preset: None,
             security: Some(PdfSecurityOptions {
                 mode: "protect".to_string(),
                 user_password: "secret123".to_string(),
@@ -3253,13 +4466,16 @@ mod tests {
             highlights: vec![],
             drawings: vec![],
             images: vec![],
+            redactions: vec![],
             form_updates: vec![],
             page_ops: None,
             metadata: None,
             clear_metadata: false,
+            sanitize_document: false,
             create_backup: false,
             compress: true,
             optimize: false,
+            image_preset: None,
             security: Some(PdfSecurityOptions {
                 mode: "remove".to_string(),
                 user_password: String::new(),
@@ -3331,13 +4547,16 @@ mod tests {
                 alpha_base64: Some(BASE64.encode(&alpha)),
                 jpeg_base64: None,
             }],
+            redactions: vec![],
             form_updates: vec![],
             page_ops: None,
             metadata: None,
             clear_metadata: false,
+            sanitize_document: false,
             create_backup: false,
             compress: true,
             optimize: false,
+            image_preset: None,
             security: None,
         })
         .expect("Sauvegarde avec annotations (surlignage + dessin + image/signature) devrait réussir");
@@ -3457,13 +4676,16 @@ mod tests {
             highlights: vec![],
             drawings: vec![],
             images: vec![],
+            redactions: vec![],
             form_updates: vec![],
             page_ops: None,
             metadata: None,
             clear_metadata: false,
+            sanitize_document: false,
             create_backup: false,
             compress: false,
             optimize: false,
+            image_preset: None,
             security: None,
         });
 
@@ -3505,6 +4727,8 @@ mod tests {
                 box_height: 16.0,
                 new_text: "Nouveau Texte".to_string(),
                 font_size: 14.0,
+                font_family: "Helvetica".to_string(),
+                angle_deg: 0.0,
                 color_hex: "#111827".to_string(),
                 bg_color_hex: "#ffffff".to_string(),
                 is_new_text: false,
@@ -3512,13 +4736,16 @@ mod tests {
             highlights: vec![],
             drawings: vec![],
             images: vec![],
+            redactions: vec![],
             form_updates: vec![],
             page_ops: None,
             metadata: None,
             clear_metadata: false,
+            sanitize_document: false,
             create_backup: false,
             compress: false,
             optimize: false,
+            image_preset: None,
             security: None,
         })
         .expect("Remplacement texte devrait réussir");
@@ -3549,6 +4776,8 @@ mod tests {
                 box_height: 16.0,
                 new_text: String::new(),
                 font_size: 14.0,
+                font_family: "Helvetica".to_string(),
+                angle_deg: 0.0,
                 color_hex: "#111827".to_string(),
                 bg_color_hex: "#ffffff".to_string(),
                 is_new_text: false,
@@ -3556,13 +4785,16 @@ mod tests {
             highlights: vec![],
             drawings: vec![],
             images: vec![],
+            redactions: vec![],
             form_updates: vec![],
             page_ops: None,
             metadata: None,
             clear_metadata: false,
+            sanitize_document: false,
             create_backup: false,
             compress: false,
             optimize: false,
+            image_preset: None,
             security: None,
         })
         .expect("Suppression texte devrait réussir");
@@ -3586,6 +4818,8 @@ mod tests {
                 box_height: 14.0,
                 new_text: "Repli".to_string(),
                 font_size: 12.0,
+                font_family: "Helvetica".to_string(),
+                angle_deg: 0.0,
                 color_hex: "#111827".to_string(),
                 bg_color_hex: "#ffffff".to_string(),
                 is_new_text: false,
@@ -3593,13 +4827,16 @@ mod tests {
             highlights: vec![],
             drawings: vec![],
             images: vec![],
+            redactions: vec![],
             form_updates: vec![],
             page_ops: None,
             metadata: None,
             clear_metadata: false,
+            sanitize_document: false,
             create_backup: false,
             compress: false,
             optimize: false,
+            image_preset: None,
             security: None,
         })
         .expect("Repli devrait réussir avec avertissement");
@@ -3628,6 +4865,7 @@ mod tests {
             highlights: vec![],
             drawings: vec![],
             images: vec![],
+            redactions: vec![],
             form_updates: vec![],
             page_ops: Some(PageOperation {
                 rotations: HashMap::new(),
@@ -3636,9 +4874,11 @@ mod tests {
             }),
             metadata: None,
             clear_metadata: false,
+            sanitize_document: false,
             create_backup: false,
             compress: false,
             optimize: false,
+            image_preset: None,
             security: None,
         })
         .expect("Suppression de page devrait réussir");
@@ -3698,13 +4938,16 @@ mod tests {
             highlights: vec![],
             drawings: vec![],
             images: vec![],
+            redactions: vec![],
             form_updates: vec![],
             page_ops: None,
             metadata: None,
             clear_metadata: true,
+            sanitize_document: false,
             create_backup: false,
             compress: false,
             optimize: false,
+            image_preset: None,
             security: None,
         })
         .expect("Nettoyage complet des métadonnées devrait réussir");
@@ -3744,13 +4987,16 @@ mod tests {
             highlights: vec![],
             drawings: vec![],
             images: vec![],
+            redactions: vec![],
             form_updates: vec![],
             page_ops: None,
             metadata: None,
             clear_metadata: false,
+            sanitize_document: false,
             create_backup: false,
             compress: true,
             optimize: false,
+            image_preset: None,
             security: Some(PdfSecurityOptions {
                 mode: "protect".to_string(),
                 user_password: String::new(),
@@ -3778,13 +5024,16 @@ mod tests {
             highlights: vec![],
             drawings: vec![],
             images: vec![],
+            redactions: vec![],
             form_updates: vec![],
             page_ops: None,
             metadata: None,
             clear_metadata: false,
+            sanitize_document: false,
             create_backup: false,
             compress: true,
             optimize: false,
+            image_preset: None,
             security: Some(PdfSecurityOptions {
                 mode: "keep".to_string(),
                 user_password: String::new(),
@@ -3827,6 +5076,7 @@ mod tests {
             highlights: vec![],
             drawings: vec![],
             images: vec![],
+            redactions: vec![],
             form_updates: vec![],
             page_ops: None,
             metadata: Some(PdfMetadata {
@@ -3836,9 +5086,11 @@ mod tests {
                 keywords: String::new(),
             }),
             clear_metadata: false,
+            sanitize_document: false,
             create_backup: true,
             compress: false,
             optimize: false,
+            image_preset: None,
             security: None,
         })
         .expect("Sauvegarde avec backup");
@@ -3867,13 +5119,16 @@ mod tests {
                 highlights: vec![],
                 drawings: vec![],
                 images: vec![],
+                redactions: vec![],
                 form_updates: vec![],
                 page_ops: None,
                 metadata: None,
                 clear_metadata: false,
+                sanitize_document: false,
                 create_backup: false,
                 compress: false,
                 optimize: false,
+                image_preset: None,
                 security: None,
             });
             assert!(err.is_err(), "L'écriture sur un fichier verrouillé doit échouer");
@@ -3922,13 +5177,16 @@ mod tests {
             highlights: vec![],
             drawings: vec![],
             images: vec![],
+            redactions: vec![],
             form_updates: vec![],
             page_ops: None,
             metadata: None,
             clear_metadata: false,
+            sanitize_document: false,
             create_backup: false,
             compress: false,
             optimize: false,
+            image_preset: None,
             security: None,
         })
         .unwrap();
@@ -3945,6 +5203,7 @@ mod tests {
             highlights: vec![],
             drawings: vec![],
             images: vec![],
+            redactions: vec![],
             form_updates: vec![FormFieldUpdate {
                 widget_obj_id: Some(loaded.form_fields[0].widget_obj_id),
                 name: "nom_client".to_string(),
@@ -3961,9 +5220,11 @@ mod tests {
                 keywords: "€".to_string(),
             }),
             clear_metadata: false,
+            sanitize_document: false,
             create_backup: false,
             compress: false,
             optimize: false,
+            image_preset: None,
             security: None,
         })
         .unwrap();
@@ -4170,6 +5431,7 @@ mod tests {
             highlights: vec![],
             drawings: vec![],
             images: vec![],
+            redactions: vec![],
             form_updates: vec![
                 FormFieldUpdate {
                     widget_obj_id: Some(r2),
@@ -4199,9 +5461,11 @@ mod tests {
             page_ops: None,
             metadata: None,
             clear_metadata: false,
+            sanitize_document: false,
             create_backup: false,
             compress: false,
             optimize: false,
+            image_preset: None,
             security: None,
         })
         .expect("Sauvegarde formulaires avancés");
@@ -4273,6 +5537,8 @@ mod tests {
                 box_height: 12.0,
                 new_text: "X".to_string(),
                 font_size: 9999.0,
+                font_family: "Helvetica".to_string(),
+                angle_deg: 0.0,
                 color_hex: "#000000".to_string(),
                 bg_color_hex: "#ffffff".to_string(),
                 is_new_text: true,
@@ -4280,13 +5546,16 @@ mod tests {
             highlights: vec![],
             drawings: vec![],
             images: vec![],
+            redactions: vec![],
             form_updates: vec![],
             page_ops: None,
             metadata: None,
             clear_metadata: false,
+            sanitize_document: false,
             create_backup: false,
             compress: false,
             optimize: false,
+            image_preset: None,
             security: None,
         });
         assert!(bad_font.is_err());
@@ -4327,13 +5596,16 @@ mod tests {
                     jpeg_base64: Some(jpeg_b64),
                 },
             ],
+            redactions: vec![],
             form_updates: vec![],
             page_ops: None,
             metadata: None,
             clear_metadata: false,
+            sanitize_document: false,
             create_backup: false,
             compress: false,
             optimize: false,
+            image_preset: None,
             security: None,
         })
         .expect("JPEG /DCTDecode doit réussir");
@@ -4368,5 +5640,265 @@ mod tests {
         assert!(names.contains(&"nom_client#2"));
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_redaction_and_sanitize_document() {
+        let dir = std::env::temp_dir().join("editpdf_redact_test");
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let src = dir.join("sensitive.pdf").to_string_lossy().to_string();
+        let out = dir.join("redacted.pdf").to_string_lossy().to_string();
+        create_sample_pdf(&src);
+
+        // Ajoute /OpenAction JavaScript et /Outlines pour tester sanitize_document
+        let mut doc = Document::load(&src).unwrap();
+        let cat_id = doc.trailer.get(b"Root").unwrap().as_reference().unwrap();
+        let mut js_action = Dictionary::new();
+        js_action.set("S", Object::Name(b"JavaScript".to_vec()));
+        js_action.set("JS", Object::String(b"app.alert(1)".to_vec(), StringFormat::Literal));
+        let js_id = doc.add_object(Object::Dictionary(js_action));
+        let out_id = doc.add_object(Object::Dictionary(Dictionary::new()));
+        if let Ok(Object::Dictionary(cat)) = doc.get_object_mut(cat_id) {
+            cat.set("OpenAction", Object::Reference(js_id));
+            cat.set("Outlines", Object::Reference(out_id));
+        }
+        doc.save(&src).unwrap();
+
+        // Caviarde "Bonjour PDF" (72, 720) + champ nom_client (72..250, 650..672) + sanitize
+        let saved = save_pdf_document(SavePdfRequest {
+            source_path: src.clone(),
+            output_path: out.clone(),
+            source_password: None,
+            text_edits: vec![],
+            highlights: vec![],
+            drawings: vec![],
+            images: vec![],
+            redactions: vec![
+                RedactionOp {
+                    page_number: 1,
+                    x: 68.0,
+                    y: 714.0,
+                    width: 110.0,
+                    height: 20.0,
+                    fill_color_hex: "#000000".to_string(),
+                    expected_removed_texts: vec!["Bonjour PDF".to_string()],
+                },
+                RedactionOp {
+                    page_number: 1,
+                    x: 70.0,
+                    y: 648.0,
+                    width: 190.0,
+                    height: 28.0,
+                    fill_color_hex: "#000000".to_string(),
+                    expected_removed_texts: vec![],
+                },
+            ],
+            form_updates: vec![],
+            page_ops: None,
+            metadata: None,
+            clear_metadata: false,
+            sanitize_document: true,
+            create_backup: false,
+            compress: false,
+            optimize: false,
+            image_preset: None,
+            security: None,
+        })
+        .expect("Caviardage + nettoyage profond devrait réussir");
+
+        assert!(saved.form_fields.is_empty(), "Le champ formulaire caviardé doit être supprimé");
+        let reloaded = Document::load(&out).unwrap();
+        let extracted = reloaded.extract_text(&[1]).unwrap_or_default();
+        assert!(!extracted.contains("Bonjour PDF"), "Le texte caviardé doit être introuvable");
+        let raw = fs::read(&out).unwrap();
+        assert!(!bytes_contain(&raw, b"Bonjour PDF"));
+        assert!(!bytes_contain(&raw, b"app.alert"));
+        let cat = reloaded.catalog().unwrap();
+        assert!(cat.get(b"OpenAction").is_err());
+        assert!(cat.get(b"Outlines").is_err());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_standard_fonts_and_rotated_text() {
+        let dir = std::env::temp_dir().join("editpdf_fonts_test");
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let src = dir.join("base.pdf").to_string_lossy().to_string();
+        let out = dir.join("styled.pdf").to_string_lossy().to_string();
+        create_sample_pdf(&src);
+
+        let saved = save_pdf_document(SavePdfRequest {
+            source_path: src.clone(),
+            output_path: out.clone(),
+            source_password: None,
+            text_edits: vec![TextEditOp {
+                page_number: 1,
+                x: 150.0,
+                y: 400.0,
+                box_x: 150.0,
+                box_y: 400.0,
+                box_width: 0.0,
+                box_height: 0.0,
+                new_text: "Texte incliné 日本".to_string(),
+                font_size: 16.0,
+                font_family: "Times-BoldItalic".to_string(),
+                angle_deg: 45.0,
+                color_hex: "#1d4ed8".to_string(),
+                bg_color_hex: "#ffffff".to_string(),
+                is_new_text: true,
+            }],
+            highlights: vec![],
+            drawings: vec![],
+            images: vec![],
+            redactions: vec![],
+            form_updates: vec![],
+            page_ops: None,
+            metadata: None,
+            clear_metadata: false,
+            sanitize_document: false,
+            create_backup: false,
+            compress: false,
+            optimize: false,
+            image_preset: None,
+            security: None,
+        })
+        .expect("Écriture avec police standard + rotation");
+
+        assert!(
+            saved.warnings.iter().any(|w| w.contains("Windows-1252")),
+            "Les caractères hors WinAnsi doivent déclencher un avertissement visible"
+        );
+        let raw = fs::read(&out).unwrap();
+        assert!(bytes_contain(&raw, b"Times-BoldItalic"));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_advanced_page_tools_blank_duplicate_crop_decorate() {
+        let dir = std::env::temp_dir().join("editpdf_pagetools_test");
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let src = dir.join("base.pdf").to_string_lossy().to_string();
+        create_multipage_pdf(&src, 2);
+
+        let (session, _) = open_document_session(&src, None).unwrap();
+        // 1. Insérer une page blanche après page 1 -> 3 pages
+        let (session, sum1) = apply_page_tool_to_session(
+            &session,
+            PageToolAction::InsertBlank { after_page: 1 },
+            "base.pdf".to_string(),
+        )
+        .unwrap();
+        assert_eq!(sum1.page_count, 3);
+
+        // 2. Dupliquer la page 1 -> 4 pages
+        let (session, sum2) = apply_page_tool_to_session(
+            &session,
+            PageToolAction::Duplicate { page_number: 1 },
+            "base.pdf".to_string(),
+        )
+        .unwrap();
+        assert_eq!(sum2.page_count, 4);
+
+        // 3. Recadrage /CropBox sur page 1
+        let (session, _) = apply_page_tool_to_session(
+            &session,
+            PageToolAction::CropOrResize {
+                ranges: "1".to_string(),
+                margin_left: 20.0,
+                margin_bottom: 20.0,
+                margin_right: 20.0,
+                margin_top: 20.0,
+                resize_preset: String::new(),
+            },
+            "base.pdf".to_string(),
+        )
+        .unwrap();
+        let p1 = session.doc.get_pages()[&1];
+        assert!(session.doc.get_object(p1).unwrap().as_dict().unwrap().has(b"CropBox"));
+
+        // 4. Numérotation + filigrane
+        let (session, _) = apply_page_tool_to_session(
+            &session,
+            PageToolAction::DecoratePages {
+                ranges: "1-4".to_string(),
+                header: "Confidentiel".to_string(),
+                footer: "EditPDF".to_string(),
+                watermark: "BROUILLON".to_string(),
+                page_numbers: true,
+            },
+            "base.pdf".to_string(),
+        )
+        .unwrap();
+        let txt = session.doc.extract_text(&[1]).unwrap_or_default();
+        assert!(txt.contains("BROUILLON") || bytes_contain(&session.display_bytes, b"BROUILLON"));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_image_downsampling_and_deduplication() {
+        let mut doc = Document::with_version("1.5");
+        let w = 1200u32;
+        let h = 900u32;
+        // Image RGB dégradée non triviale
+        let mut rgb = Vec::with_capacity((w * h * 3) as usize);
+        for y in 0..h {
+            for x in 0..w {
+                rgb.push(((x * 255) / w) as u8);
+                rgb.push(((y * 255) / h) as u8);
+                rgb.push((((x + y) * 127) / (w + h)) as u8);
+            }
+        }
+        let mk_img = |d: &mut Document, data: Vec<u8>| {
+            let mut dict = Dictionary::new();
+            dict.set("Type", Object::Name(b"XObject".to_vec()));
+            dict.set("Subtype", Object::Name(b"Image".to_vec()));
+            dict.set("Width", Object::Integer(w as i64));
+            dict.set("Height", Object::Integer(h as i64));
+            dict.set("ColorSpace", Object::Name(b"DeviceRGB".to_vec()));
+            dict.set("BitsPerComponent", Object::Integer(8));
+            d.add_object(Stream::new(dict, data))
+        };
+        let img1 = mk_img(&mut doc, rgb.clone());
+        let img2 = mk_img(&mut doc, rgb);
+
+        let mut xobjs = Dictionary::new();
+        xobjs.set("Im1", Object::Reference(img1));
+        xobjs.set("Im2", Object::Reference(img2));
+        let mut res = Dictionary::new();
+        res.set("XObject", Object::Dictionary(xobjs));
+        let mut page = Dictionary::new();
+        page.set("Type", Object::Name(b"Page".to_vec()));
+        page.set("Resources", Object::Dictionary(res));
+        let page_id = doc.add_object(Object::Dictionary(page));
+        let mut pages = Dictionary::new();
+        pages.set("Type", Object::Name(b"Pages".to_vec()));
+        pages.set("Kids", Object::Array(vec![Object::Reference(page_id)]));
+        pages.set("Count", Object::Integer(1));
+        let pages_id = doc.add_object(Object::Dictionary(pages));
+        let mut catalog = Dictionary::new();
+        catalog.set("Type", Object::Name(b"Catalog".to_vec()));
+        catalog.set("Pages", Object::Reference(pages_id));
+        let cat_id = doc.add_object(Object::Dictionary(catalog));
+        doc.trailer.set("Root", Object::Reference(cat_id));
+
+        // 1. Déduplication retire le doublon img2
+        let deduped = deduplicate_image_xobjects(&mut doc);
+        assert_eq!(deduped, 1);
+
+        // 2. Préréglage "screen" (800 px max, JPEG) réduit fortement la taille
+        let reencoded = optimize_embedded_images(&mut doc, "screen");
+        assert_eq!(reencoded, 1);
+        let s = doc.get_object(img1).unwrap().as_stream().unwrap();
+        assert!(s.dict.get(b"Width").unwrap().as_i64().unwrap() <= 800);
+        assert_eq!(s.dict.get(b"Filter").unwrap().as_name().unwrap(), b"DCTDecode");
+        assert!(s.content.len() < 100_000, "L'image 1200x900 RGB doit être fortement compressée en JPEG");
     }
 }

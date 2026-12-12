@@ -27,6 +27,15 @@
   "bundle": {
     "active": true,
     "targets": ["nsis"],
+    "fileAssociations": [
+      {
+        "ext": ["pdf"],
+        "name": "Document PDF",
+        "description": "Fichier Portable Document Format (PDF)",
+        "mimeType": "application/pdf",
+        "role": "Editor"
+      }
+    ],
     "icon": [
       "icons/icon.png",
       "icons/icon.ico"

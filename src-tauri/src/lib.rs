@@ -1,28 +1,112 @@
 mod path_registry;
 mod pdf_engine;
+mod signature_store;
 
 use path_registry::{
     suggested_pdf_filename, validate_pdf_file_path, PathRegistry, PickedFileInfo, PickedFolderInfo,
 };
 use pdf_engine::{
-    extract_pages_from_doc, merge_pdf_documents, open_document_session, save_document_from_session,
+    apply_page_tool_to_session, estimate_compression_sizes, extract_pages_from_doc,
+    merge_pdf_documents, open_document_session, save_document_from_session, CompressionEstimate,
     DrawingOp, EncryptionPermissionsInfo, FormFieldInfo, FormFieldUpdate, HighlightOp, ImageOp,
-    MergeSource, OpenDocumentSession, PageOperation, PdfMetadata, PdfSecurityOptions,
-    SavePdfRequest, TextEditOp,
+    MergeSource, OpenDocumentSession, PageOperation, PageToolAction, PdfMetadata,
+    PdfSecurityOptions, RedactionOp, SavePdfRequest, TextEditOp,
 };
+use base64::Engine as _;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
+use std::fs;
+use std::io::Read;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
+use std::time::{SystemTime, UNIX_EPOCH};
 use tauri::ipc::Response;
-use tauri::{AppHandle, Emitter, State, Window};
+use tauri::{AppHandle, DragDropEvent, Emitter, Manager, State, Window, WindowEvent};
 use tauri_plugin_dialog::{DialogExt, MessageDialogButtons, MessageDialogKind};
 
 #[derive(Default)]
 struct RegistryState {
     registry: Mutex<PathRegistry>,
     sessions: Mutex<HashMap<String, OpenDocumentSession>>,
+    startup_doc: Mutex<Option<PickedFileInfo>>,
     busy: AtomicBool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct StoredRecentEntry {
+    path: String,
+    opened_at_ms: u64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct RecentFileInfo {
+    pub id: String,
+    pub file_name: String,
+    pub opened_at_ms: u64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct DroppedImagePayload {
+    file_name: String,
+    mime: String,
+    data_base64: String,
+}
+
+const MAX_RECENT_FILES: usize = 10;
+const MAX_DROPPED_IMAGE_BYTES: u64 = 25 * 1024 * 1024;
+
+fn now_unix_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+/// Vérifie qu'un chemin est un fichier ordinaire contenant l'en-tête `%PDF-` dans ses 1024 premiers octets (EDI-29).
+fn validate_pdf_header_and_regular_file(path: &Path) -> Result<(), String> {
+    let meta = fs::metadata(path).map_err(|_| "Fichier introuvable ou inaccessible.".to_string())?;
+    if !meta.is_file() {
+        return Err("Seuls les fichiers ordinaires sont acceptés.".to_string());
+    }
+    let mut file = fs::File::open(path).map_err(|e| format!("Impossible d'ouvrir le fichier: {e}"))?;
+    let mut head = [0u8; 1024];
+    let n = file.read(&mut head).map_err(|e| format!("Lecture impossible: {e}"))?;
+    let slice = &head[..n];
+    if !slice.windows(5).any(|w| w == b"%PDF-") {
+        return Err("Ce fichier ne possède pas d'en-tête PDF valide (%PDF-).".to_string());
+    }
+    Ok(())
+}
+
+fn recents_file_path(app: &AppHandle) -> Option<PathBuf> {
+    let dir = app.path().app_local_data_dir().ok()?;
+    let _ = fs::create_dir_all(&dir);
+    Some(dir.join("recents.json"))
+}
+
+fn record_recent_file(app: &AppHandle, path: &Path) {
+    let Some(store_path) = recents_file_path(app) else {
+        return;
+    };
+    let canonical = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let path_str = canonical.to_string_lossy().to_string();
+    let mut entries: Vec<StoredRecentEntry> = fs::read_to_string(&store_path)
+        .ok()
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_default();
+    entries.retain(|e| !e.path.eq_ignore_ascii_case(&path_str));
+    entries.insert(
+        0,
+        StoredRecentEntry {
+            path: path_str,
+            opened_at_ms: now_unix_ms(),
+        },
+    );
+    entries.truncate(MAX_RECENT_FILES);
+    if let Ok(json) = serde_json::to_string_pretty(&entries) {
+        let _ = fs::write(store_path, json);
+    }
 }
 
 struct BusyGuard<'a>(&'a AtomicBool);
@@ -70,15 +154,21 @@ pub struct FrontendSavePdfRequest {
     pub drawings: Vec<DrawingOp>,
     #[serde(default)]
     pub images: Vec<ImageOp>,
+    #[serde(default)]
+    pub redactions: Vec<RedactionOp>,
     pub form_updates: Vec<FormFieldUpdate>,
     pub page_ops: Option<PageOperation>,
     pub metadata: Option<PdfMetadata>,
     #[serde(default)]
     pub clear_metadata: bool,
     #[serde(default)]
+    pub sanitize_document: bool,
+    #[serde(default)]
     pub create_backup: bool,
     pub compress: bool,
     pub optimize: bool,
+    #[serde(default)]
+    pub image_preset: Option<String>,
     pub security: Option<PdfSecurityOptions>,
 }
 
@@ -299,6 +389,7 @@ async fn get_pdf_bytes(
 
 #[tauri::command]
 async fn open_pdf(
+    app: AppHandle,
     doc_id: String,
     password: Option<String>,
     state: State<'_, RegistryState>,
@@ -318,7 +409,7 @@ async fn open_pdf(
 
     let active_info = {
         let mut reg = lock_registry(&state)?;
-        let info = reg.register_active_doc(path)?;
+        let info = reg.register_active_doc(path.clone())?;
         if summary.is_encrypted {
             reg.set_password(&info.id, Some(password.unwrap_or_default()));
         } else {
@@ -331,6 +422,7 @@ async fn open_pdf(
         let mut sessions = lock_sessions(&state)?;
         sessions.insert(active_info.id.clone(), session);
     }
+    record_recent_file(&app, &path);
 
     Ok(FrontendPdfPayload {
         doc_id: active_info.id,
@@ -346,6 +438,7 @@ async fn open_pdf(
 
 #[tauri::command]
 async fn save_pdf(
+    app: AppHandle,
     request: FrontendSavePdfRequest,
     state: State<'_, RegistryState>,
 ) -> Result<FrontendSavePdfResult, String> {
@@ -387,13 +480,16 @@ async fn save_pdf(
         highlights: request.highlights,
         drawings: request.drawings,
         images: request.images,
+        redactions: request.redactions,
         form_updates: request.form_updates,
         page_ops: request.page_ops,
         metadata: request.metadata,
         clear_metadata: request.clear_metadata,
+        sanitize_document: request.sanitize_document,
         create_backup: request.create_backup,
         compress: request.compress,
         optimize: request.optimize,
+        image_preset: request.image_preset,
         security: request.security,
     };
 
@@ -410,7 +506,7 @@ async fn save_pdf(
 
     let active_info = {
         let mut reg = lock_registry(&state)?;
-        let info = reg.register_active_doc(output_path)?;
+        let info = reg.register_active_doc(output_path.clone())?;
         if summary.is_encrypted {
             reg.set_password(&info.id, next_password.or_else(|| Some(String::new())));
         } else {
@@ -418,6 +514,7 @@ async fn save_pdf(
         }
         info
     };
+    record_recent_file(&app, &output_path);
 
     {
         let mut sessions = lock_sessions(&state)?;
@@ -588,11 +685,354 @@ async fn extract_pages(
     }
 }
 
+#[derive(Debug, Clone, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum FrontendPageToolAction {
+    InsertBlank {
+        after_page: u32,
+    },
+    Duplicate {
+        page_number: u32,
+    },
+    InsertImagePage {
+        after_page: u32,
+        pixel_width: u32,
+        pixel_height: u32,
+        rgb_base64: String,
+        #[serde(default)]
+        jpeg_base64: Option<String>,
+    },
+    InsertPdfPages {
+        after_page: u32,
+        source_doc_id: String,
+        ranges: String,
+    },
+    CropOrResize {
+        ranges: String,
+        margin_left: f32,
+        margin_bottom: f32,
+        margin_right: f32,
+        margin_top: f32,
+        resize_preset: String,
+    },
+    DecoratePages {
+        ranges: String,
+        header: String,
+        footer: String,
+        watermark: String,
+        page_numbers: bool,
+    },
+}
+
+#[tauri::command]
+async fn apply_page_tool(
+    doc_id: String,
+    action: FrontendPageToolAction,
+    state: State<'_, RegistryState>,
+) -> Result<FrontendPdfPayload, String> {
+    let _guard = BusyGuard::acquire(&state.busy)?;
+    let (file_name, engine_action) = {
+        let reg = lock_registry(&state)?;
+        let cur_path = reg.resolve_writable_doc(&doc_id)?;
+        let fname = cur_path
+            .file_name()
+            .map(|n| n.to_string_lossy().to_string())
+            .unwrap_or_else(|| "document.pdf".to_string());
+        let act = match action {
+            FrontendPageToolAction::InsertBlank { after_page } => {
+                PageToolAction::InsertBlank { after_page }
+            }
+            FrontendPageToolAction::Duplicate { page_number } => {
+                PageToolAction::Duplicate { page_number }
+            }
+            FrontendPageToolAction::InsertImagePage {
+                after_page,
+                pixel_width,
+                pixel_height,
+                rgb_base64,
+                jpeg_base64,
+            } => PageToolAction::InsertImagePage {
+                after_page,
+                pixel_width,
+                pixel_height,
+                rgb_base64,
+                jpeg_base64,
+            },
+            FrontendPageToolAction::InsertPdfPages {
+                after_page,
+                source_doc_id,
+                ranges,
+            } => {
+                let sp = reg.resolve_read(&source_doc_id)?;
+                let spwd = reg.get_password(&source_doc_id);
+                PageToolAction::InsertPdfPages {
+                    after_page,
+                    source_path: sp.to_string_lossy().to_string(),
+                    source_password: spwd,
+                    ranges,
+                }
+            }
+            FrontendPageToolAction::CropOrResize {
+                ranges,
+                margin_left,
+                margin_bottom,
+                margin_right,
+                margin_top,
+                resize_preset,
+            } => PageToolAction::CropOrResize {
+                ranges,
+                margin_left,
+                margin_bottom,
+                margin_right,
+                margin_top,
+                resize_preset,
+            },
+            FrontendPageToolAction::DecoratePages {
+                ranges,
+                header,
+                footer,
+                watermark,
+                page_numbers,
+            } => PageToolAction::DecoratePages {
+                ranges,
+                header,
+                footer,
+                watermark,
+                page_numbers,
+            },
+        };
+        (fname, act)
+    };
+
+    let existing_session = {
+        let sessions = lock_sessions(&state)?;
+        sessions
+            .get(&doc_id)
+            .cloned()
+            .ok_or_else(|| "Session document introuvable.".to_string())?
+    };
+
+    let (next_session, summary) = tauri::async_runtime::spawn_blocking(move || {
+        apply_page_tool_to_session(&existing_session, engine_action, file_name)
+    })
+    .await
+    .map_err(|e| format!("Erreur interne de tâche: {e}"))??;
+
+    {
+        let mut sessions = lock_sessions(&state)?;
+        sessions.insert(doc_id.clone(), next_session);
+    }
+
+    Ok(FrontendPdfPayload {
+        doc_id,
+        file_name: summary.file_name,
+        page_count: summary.page_count,
+        file_size_bytes: summary.file_size_bytes,
+        is_encrypted: summary.is_encrypted,
+        permissions: summary.permissions,
+        metadata: summary.metadata,
+        form_fields: summary.form_fields,
+    })
+}
+
+#[tauri::command]
+fn estimate_compression(
+    doc_id: String,
+    state: State<'_, RegistryState>,
+) -> Result<CompressionEstimate, String> {
+    let sessions = lock_sessions(&state)?;
+    let session = sessions
+        .get(&doc_id)
+        .ok_or_else(|| "Document non chargé en mémoire.".to_string())?;
+    Ok(estimate_compression_sizes(session))
+}
+
+#[tauri::command]
+fn take_startup_file(state: State<'_, RegistryState>) -> Result<Option<PickedFileInfo>, String> {
+    let mut guard = state
+        .startup_doc
+        .lock()
+        .map_err(|_| "Verrou interne indisponible".to_string())?;
+    Ok(guard.take())
+}
+
+#[tauri::command]
+fn list_recent_files(
+    app: AppHandle,
+    state: State<'_, RegistryState>,
+) -> Result<Vec<RecentFileInfo>, String> {
+    let Some(store_path) = recents_file_path(&app) else {
+        return Ok(Vec::new());
+    };
+    let entries: Vec<StoredRecentEntry> = fs::read_to_string(&store_path)
+        .ok()
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_default();
+    let mut reg = lock_registry(&state)?;
+    let mut out = Vec::new();
+    for entry in entries.into_iter().take(MAX_RECENT_FILES) {
+        let p = PathBuf::from(&entry.path);
+        if validate_pdf_header_and_regular_file(&p).is_ok() {
+            if let Ok(info) = reg.register_active_doc(p) {
+                out.push(RecentFileInfo {
+                    id: info.id,
+                    file_name: info.file_name,
+                    opened_at_ms: entry.opened_at_ms,
+                });
+            }
+        }
+    }
+    Ok(out)
+}
+
+fn signatures_file_path(app: &AppHandle) -> Result<PathBuf, String> {
+    let dir = app
+        .path()
+        .app_local_data_dir()
+        .map_err(|_| "Dossier de données local introuvable.".to_string())?;
+    let _ = fs::create_dir_all(&dir);
+    Ok(dir.join("signatures.dpapi"))
+}
+
+#[tauri::command]
+fn list_saved_signatures(app: AppHandle) -> Result<Vec<signature_store::SavedSignature>, String> {
+    let path = signatures_file_path(&app)?;
+    signature_store::load_signatures(&path)
+}
+
+#[tauri::command]
+fn save_signature_item(
+    app: AppHandle,
+    name: String,
+    png_data_url: String,
+) -> Result<Vec<signature_store::SavedSignature>, String> {
+    if !png_data_url.starts_with("data:image/png;base64,") || png_data_url.len() > 2 * 1024 * 1024 {
+        return Err("Signature PNG invalide ou trop volumineuse.".to_string());
+    }
+    let path = signatures_file_path(&app)?;
+    let mut list = signature_store::load_signatures(&path).unwrap_or_default();
+    let clean_name = if name.trim().is_empty() {
+        format!("Signature {}", list.len() + 1)
+    } else {
+        name.trim().to_string()
+    };
+    list.push(signature_store::SavedSignature {
+        id: format!("sig_{}", now_unix_ms()),
+        name: clean_name,
+        png_data_url,
+    });
+    if list.len() > 20 {
+        list.drain(0..list.len() - 20);
+    }
+    signature_store::save_signatures(&path, &list)?;
+    Ok(list)
+}
+
+#[tauri::command]
+fn delete_signature_item(
+    app: AppHandle,
+    id: String,
+) -> Result<Vec<signature_store::SavedSignature>, String> {
+    let path = signatures_file_path(&app)?;
+    let mut list = signature_store::load_signatures(&path).unwrap_or_default();
+    list.retain(|s| s.id != id);
+    signature_store::save_signatures(&path, &list)?;
+    Ok(list)
+}
+
+#[tauri::command]
+fn clear_recent_files(app: AppHandle) -> Result<(), String> {
+    if let Some(store_path) = recents_file_path(&app) {
+        let _ = fs::remove_file(store_path);
+    }
+    Ok(())
+}
+
+fn handle_dropped_paths(window: &Window, paths: Vec<PathBuf>) {
+    let state = window.state::<RegistryState>();
+    let mut pdf_infos: Vec<PickedFileInfo> = Vec::new();
+    let mut image_candidate: Option<(PathBuf, &'static str)> = None;
+
+    for p in paths {
+        let ext = p
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|e| e.to_ascii_lowercase())
+            .unwrap_or_default();
+        if ext == "pdf" {
+            if validate_pdf_header_and_regular_file(&p).is_ok() {
+                if let Ok(mut reg) = state.registry.lock() {
+                    if let Ok(info) = reg.register_active_doc(p) {
+                        pdf_infos.push(info);
+                    }
+                }
+            }
+        } else if matches!(ext.as_str(), "png" | "jpg" | "jpeg" | "webp") && image_candidate.is_none()
+        {
+            let mime = match ext.as_str() {
+                "png" => "image/png",
+                "webp" => "image/webp",
+                _ => "image/jpeg",
+            };
+            if let Ok(meta) = fs::metadata(&p) {
+                if meta.is_file() && meta.len() <= MAX_DROPPED_IMAGE_BYTES {
+                    image_candidate = Some((p, mime));
+                }
+            }
+        }
+    }
+
+    if pdf_infos.len() == 1 {
+        let _ = window.emit("editpdf:drop-pdf", &pdf_infos[0]);
+    } else if pdf_infos.len() >= 2 {
+        let _ = window.emit("editpdf:drop-merge-pdfs", &pdf_infos);
+    } else if let Some((img_path, mime)) = image_candidate {
+        if let Ok(bytes) = fs::read(&img_path) {
+            let file_name = img_path
+                .file_name()
+                .map(|n| n.to_string_lossy().to_string())
+                .unwrap_or_else(|| "image".to_string());
+            let payload = DroppedImagePayload {
+                file_name,
+                mime: mime.to_string(),
+                data_base64: base64::engine::general_purpose::STANDARD.encode(bytes),
+            };
+            let _ = window.emit("editpdf:drop-image", payload);
+        }
+    }
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
         .manage(RegistryState::default())
         .plugin(tauri_plugin_dialog::init())
+        .setup(|app| {
+            // Ouverture via argument CLI / « Ouvrir avec EditPDF » (EDI-29)
+            for arg in std::env::args_os().skip(1) {
+                let p = PathBuf::from(arg);
+                if validate_pdf_header_and_regular_file(&p).is_ok() {
+                    let state = app.state::<RegistryState>();
+                    let registered = state
+                        .registry
+                        .lock()
+                        .ok()
+                        .and_then(|mut reg| reg.register_active_doc(p).ok());
+                    if let Some(info) = registered {
+                        if let Ok(mut startup) = state.startup_doc.lock() {
+                            *startup = Some(info);
+                        }
+                        break;
+                    }
+                }
+            }
+            Ok(())
+        })
+        .on_window_event(|window, event| {
+            if let WindowEvent::DragDrop(DragDropEvent::Drop { paths, .. }) = event {
+                handle_dropped_paths(window, paths.clone());
+            }
+        })
         .invoke_handler(tauri::generate_handler![
             pick_open_pdf,
             pick_merge_pdfs,
@@ -603,8 +1043,40 @@ pub fn run() {
             open_pdf,
             save_pdf,
             merge_pdfs,
-            extract_pages
+            extract_pages,
+            apply_page_tool,
+            estimate_compression,
+            take_startup_file,
+            list_recent_files,
+            clear_recent_files,
+            list_saved_signatures,
+            save_signature_item,
+            delete_signature_item
         ])
         .run(tauri::generate_context!())
         .expect("Erreur lors du lancement d'EditPDF");
+}
+
+#[cfg(test)]
+mod lib_tests {
+    use super::*;
+
+    #[test]
+    fn test_validate_pdf_header_rejects_non_pdf_and_dirs() {
+        let dir = std::env::temp_dir().join("editpdf_header_test");
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        assert!(validate_pdf_header_and_regular_file(&dir).is_err());
+
+        let fake = dir.join("fake.pdf");
+        fs::write(&fake, b"NOT A PDF FILE").unwrap();
+        assert!(validate_pdf_header_and_regular_file(&fake).is_err());
+
+        let ok = dir.join("ok.pdf");
+        fs::write(&ok, b"%PDF-1.7\n%%EOF").unwrap();
+        assert!(validate_pdf_header_and_regular_file(&ok).is_ok());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
 }
