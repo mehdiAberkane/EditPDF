@@ -32,7 +32,17 @@ let currentIsEncrypted = false;
 let currentFileSizeBytes = 0;
 let currentFileName = "";
 let isBusy = false;
+let pdfLoadingTask: ReturnType<typeof pdfjsLib.getDocument> | null = null;
 let pdfDoc: PDFDocumentProxy | null = null;
+
+function toViewportRectangle(
+  vp: PageViewport,
+  rect: [number, number, number, number]
+): [number, number, number, number] {
+  const [x1, y1] = vp.convertToViewportPoint(rect[0], rect[1]);
+  const [x2, y2] = vp.convertToViewportPoint(rect[2], rect[3]);
+  return [x1, y1, x2, y2];
+}
 let currentPage = 1;
 let totalPages = 0;
 let zoom = 1.25;
@@ -460,8 +470,12 @@ async function loadDocumentFromPayload(payload: PdfDocumentPayload) {
   secOwnerPwd.value = "";
   secPwdStrength.classList.add("hidden");
 
+  if (pdfLoadingTask) {
+    void pdfLoadingTask.destroy();
+    pdfLoadingTask = null;
+  }
   if (pdfDoc) {
-    void pdfDoc.destroy();
+    void pdfDoc.cleanup();
     pdfDoc = null;
   }
   thumbCache.clear();
@@ -469,7 +483,8 @@ async function loadDocumentFromPayload(payload: PdfDocumentPayload) {
 
   const rawBuf = await invoke<ArrayBuffer>("get_pdf_bytes", { docId: payload.doc_id });
   const bytes = new Uint8Array(rawBuf);
-  const loadingTask = pdfjsLib.getDocument({ data: bytes, isEvalSupported: false });
+  const loadingTask = pdfjsLib.getDocument({ data: bytes });
+  pdfLoadingTask = loadingTask;
   pdfDoc = await loadingTask.promise;
   totalPages = pdfDoc.numPages;
   pageOrder = Array.from({ length: totalPages }, (_, i) => i + 1);
@@ -625,7 +640,7 @@ async function paintThumbnailCard(card: HTMLElement, gen: number) {
     const offCtx = offscreen.getContext("2d");
     if (!offCtx) return;
 
-    const task = page.render({ canvasContext: offCtx, viewport: vp });
+    const task = page.render({ canvas: offscreen, canvasContext: offCtx, viewport: vp });
     thumbRenderTasks.set(p, task);
     await task.promise;
     thumbRenderTasks.delete(p);
@@ -908,7 +923,7 @@ async function renderCurrentPage() {
     const ctx = pdfCanvas.getContext("2d");
     if (ctx) {
       ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-      const task = page.render({ canvasContext: ctx, viewport });
+      const task = page.render({ canvas: pdfCanvas, canvasContext: ctx, viewport });
       currentPageRenderTask = task;
       await task.promise;
       if (currentPageRenderTask === task) currentPageRenderTask = null;
@@ -1246,7 +1261,7 @@ function renderFormOverlay(viewport: PageViewport) {
   const pageFields = formFields.filter((f) => f.page_number === currentPage);
 
   for (const field of pageFields) {
-    const [x1, y1, x2, y2] = viewport.convertToViewportRectangle(field.rect);
+    const [x1, y1, x2, y2] = toViewportRectangle(viewport, field.rect);
     const left = Math.min(x1, x2);
     const top = Math.min(y1, y2);
     const width = Math.max(Math.abs(x2 - x1), 14);
@@ -1392,7 +1407,7 @@ function renderRedactionsOverlay() {
   if (!currentViewport) return;
   const pageReds = redactions.filter((r) => r.page_number === currentPage);
   for (const r of pageReds) {
-    const [x1, y1, x2, y2] = currentViewport.convertToViewportRectangle([
+    const [x1, y1, x2, y2] = toViewportRectangle(currentViewport, [
       r.x,
       r.y,
       r.x + r.width,
@@ -1421,7 +1436,7 @@ function renderHighlightsOverlay() {
   if (!currentViewport) return;
   const pageHls = highlights.filter((h) => h.page_number === currentPage);
   for (const hl of pageHls) {
-    const [x1, y1, x2, y2] = currentViewport.convertToViewportRectangle([
+    const [x1, y1, x2, y2] = toViewportRectangle(currentViewport, [
       hl.x,
       hl.y,
       hl.x + hl.width,
@@ -1478,7 +1493,7 @@ function renderImagesOverlay() {
   const pageImgs = images.filter((im) => im.page_number === currentPage);
 
   for (const img of pageImgs) {
-    const [x1, y1, x2, y2] = currentViewport.convertToViewportRectangle([
+    const [x1, y1, x2, y2] = toViewportRectangle(currentViewport, [
       img.x,
       img.y,
       img.x + img.width,
@@ -3135,7 +3150,7 @@ function renderSearchOverlay() {
   if (!currentViewport || searchMatches.length === 0) return;
   searchMatches.forEach((m, idx) => {
     if (m.page !== currentPage) return;
-    const [x1, y1, x2, y2] = currentViewport!.convertToViewportRectangle([
+    const [x1, y1, x2, y2] = toViewportRectangle(currentViewport!, [
       m.pdfX,
       m.pdfY,
       m.pdfX + m.pdfW,
@@ -3328,7 +3343,7 @@ async function paintContinuousPage(slot: HTMLElement, pageNum: number, gen: numb
     const ctx = canvas.getContext("2d");
     if (!ctx) return;
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-    await page.render({ canvasContext: ctx, viewport }).promise;
+    await page.render({ canvas, canvasContext: ctx, viewport }).promise;
   } catch {
     // ignore cancelled
   }
@@ -3727,7 +3742,7 @@ btnPagesSorter.addEventListener("click", async () => {
         canvas.width = Math.max(1, Math.floor(vp.width));
         canvas.height = Math.max(1, Math.floor(vp.height));
         const ctx = canvas.getContext("2d");
-        if (ctx) await page.render({ canvasContext: ctx, viewport: vp }).promise;
+        if (ctx) await page.render({ canvas, canvasContext: ctx, viewport: vp }).promise;
       });
     }
   }

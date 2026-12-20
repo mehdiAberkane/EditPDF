@@ -12,12 +12,12 @@
   },
   "dependencies": {
     "@tauri-apps/api": "^2.2.0",
-    "pdfjs-dist": "^4.10.38"
+    "pdfjs-dist": "^6.5.438"
   },
   "devDependencies": {
-    "@tauri-apps/cli": "^2.2.0",
-    "typescript": "^5.7.2",
-    "vite": "^6.0.0",
+    "@tauri-apps/cli": "^2.13.1",
+    "typescript": "^7.1.2",
+    "vite": "^8.4.4",
     "vitest": "^5.1.2"
   }
 }
