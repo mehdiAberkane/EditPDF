@@ -4,3 +4,5 @@ src-tauri/target/
 *.editpdf.tmp
 .DS_Store
 Thumbs.db
+.env
+.env.*
