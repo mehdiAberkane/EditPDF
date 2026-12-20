@@ -22,14 +22,27 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
 use tauri::ipc::Response;
-use tauri::{AppHandle, DragDropEvent, Emitter, Manager, State, Window, WindowEvent};
+use tauri::{
+    AppHandle, DragDropEvent, Emitter, Manager, PhysicalPosition, PhysicalSize, State, Window,
+    WindowEvent,
+};
 use tauri_plugin_dialog::{DialogExt, MessageDialogButtons, MessageDialogKind};
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+struct WindowGeometry {
+    x: i32,
+    y: i32,
+    width: u32,
+    height: u32,
+    maximized: bool,
+}
 
 #[derive(Default)]
 struct RegistryState {
     registry: Mutex<PathRegistry>,
     sessions: Mutex<HashMap<String, OpenDocumentSession>>,
     startup_doc: Mutex<Option<PickedFileInfo>>,
+    window_geom: Mutex<Option<WindowGeometry>>,
     busy: AtomicBool,
 }
 
@@ -1002,12 +1015,128 @@ fn handle_dropped_paths(window: &Window, paths: Vec<PathBuf>) {
     }
 }
 
+fn window_state_path(app: &AppHandle) -> Option<PathBuf> {
+    let dir = app.path().app_local_data_dir().ok()?;
+    let _ = fs::create_dir_all(&dir);
+    Some(dir.join("window_state.json"))
+}
+
+fn is_rect_visible_on_monitors(
+    x: i32,
+    y: i32,
+    w: u32,
+    h: u32,
+    monitors: &[(i32, i32, u32, u32)],
+) -> bool {
+    if w < 400 || h < 300 || monitors.is_empty() {
+        return false;
+    }
+    let rx2 = x.saturating_add(w as i32);
+    let ry2 = y.saturating_add(h as i32);
+    monitors.iter().any(|&(mx, my, mw, mh)| {
+        let mx2 = mx.saturating_add(mw as i32);
+        let my2 = my.saturating_add(mh as i32);
+        let overlap_w = rx2.min(mx2) - x.max(mx);
+        let overlap_h = ry2.min(my2) - y.max(my);
+        overlap_w >= 120 && overlap_h >= 80
+    })
+}
+
+fn restore_window_geometry(app: &AppHandle) {
+    let Some(path) = window_state_path(app) else {
+        return;
+    };
+    let Ok(raw) = fs::read_to_string(&path) else {
+        return;
+    };
+    let Ok(geom) = serde_json::from_str::<WindowGeometry>(&raw) else {
+        return;
+    };
+    let Some(window) = app.get_webview_window("main") else {
+        return;
+    };
+
+    let monitors: Vec<(i32, i32, u32, u32)> = window
+        .available_monitors()
+        .unwrap_or_default()
+        .into_iter()
+        .map(|m| {
+            let p = m.position();
+            let s = m.size();
+            (p.x, p.y, s.width, s.height)
+        })
+        .collect();
+
+    if is_rect_visible_on_monitors(geom.x, geom.y, geom.width, geom.height, &monitors) {
+        let _ = window.set_size(PhysicalSize::new(geom.width, geom.height));
+        let _ = window.set_position(PhysicalPosition::new(geom.x, geom.y));
+    }
+    if geom.maximized {
+        let _ = window.maximize();
+    }
+    if let Ok(mut guard) = app.state::<RegistryState>().window_geom.lock() {
+        *guard = Some(geom);
+    }
+}
+
+fn update_and_optionally_save_window_geometry(window: &Window, persist: bool) {
+    if window.label() != "main" {
+        return;
+    }
+    if window.is_minimized().unwrap_or(false) {
+        return;
+    }
+    let maximized = window.is_maximized().unwrap_or(false);
+    let state = window.state::<RegistryState>();
+    let snapshot = {
+        let Ok(mut guard) = state.window_geom.lock() else {
+            return;
+        };
+        if maximized {
+            if let Some(prev) = guard.as_mut() {
+                prev.maximized = true;
+            } else if let (Ok(pos), Ok(size)) = (window.outer_position(), window.inner_size()) {
+                *guard = Some(WindowGeometry {
+                    x: pos.x,
+                    y: pos.y,
+                    width: size.width,
+                    height: size.height,
+                    maximized: true,
+                });
+            }
+        } else if let (Ok(pos), Ok(size)) = (window.outer_position(), window.inner_size()) {
+            // Sur Windows, une fenêtre minimisée peut remonter (-32000, -32000) avant is_minimized
+            if pos.x > -16000 && pos.y > -16000 && size.width >= 400 && size.height >= 300 {
+                *guard = Some(WindowGeometry {
+                    x: pos.x,
+                    y: pos.y,
+                    width: size.width,
+                    height: size.height,
+                    maximized: false,
+                });
+            }
+        }
+        guard.clone()
+    };
+
+    if persist {
+        if let (Some(geom), Some(path)) = (snapshot, window_state_path(window.app_handle())) {
+            if let Ok(json) = serde_json::to_string_pretty(&geom) {
+                let _ = fs::write(path, json);
+            }
+        }
+    }
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
         .manage(RegistryState::default())
         .plugin(tauri_plugin_dialog::init())
         .setup(|app| {
+            // Restaure la dernière position et taille de fenêtre enregistrées
+            restore_window_geometry(app.handle());
+
             // Ouverture via argument CLI / « Ouvrir avec EditPDF » (EDI-29)
             for arg in std::env::args_os().skip(1) {
                 let p = PathBuf::from(arg);
@@ -1028,10 +1157,17 @@ pub fn run() {
             }
             Ok(())
         })
-        .on_window_event(|window, event| {
-            if let WindowEvent::DragDrop(DragDropEvent::Drop { paths, .. }) = event {
+        .on_window_event(|window, event| match event {
+            WindowEvent::DragDrop(DragDropEvent::Drop { paths, .. }) => {
                 handle_dropped_paths(window, paths.clone());
             }
+            WindowEvent::Moved(_) | WindowEvent::Resized(_) => {
+                update_and_optionally_save_window_geometry(window, false);
+            }
+            WindowEvent::CloseRequested { .. } | WindowEvent::Destroyed => {
+                update_and_optionally_save_window_geometry(window, true);
+            }
+            _ => {}
         })
         .invoke_handler(tauri::generate_handler![
             pick_open_pdf,
@@ -1078,5 +1214,24 @@ mod lib_tests {
         assert!(validate_pdf_header_and_regular_file(&ok).is_ok());
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_window_geometry_visibility_and_serde() {
+        let monitors = vec![(0, 0, 1920, 1080)];
+        assert!(is_rect_visible_on_monitors(100, 100, 1280, 840, &monitors));
+        assert!(!is_rect_visible_on_monitors(3000, 100, 1280, 840, &monitors));
+        assert!(!is_rect_visible_on_monitors(100, 100, 200, 200, &monitors));
+
+        let g = WindowGeometry {
+            x: 120,
+            y: 80,
+            width: 1400,
+            height: 900,
+            maximized: true,
+        };
+        let json = serde_json::to_string(&g).unwrap();
+        let parsed: WindowGeometry = serde_json::from_str(&json).unwrap();
+        assert_eq!(parsed, g);
     }
 }
