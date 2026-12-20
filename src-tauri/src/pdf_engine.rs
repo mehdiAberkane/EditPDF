@@ -157,7 +157,7 @@ pub struct PdfSecurityOptions {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct HighlightOp {
     pub page_number: u32,
-    pub x: f32,      // PDF points (bas-gauche)
+    pub x: f32, // PDF points (bas-gauche)
     pub y: f32,
     pub width: f32,
     pub height: f32,
@@ -353,8 +353,10 @@ fn pdf_doc_encoding_char(b: u8) -> char {
 fn decode_pdf_string(bytes: &[u8]) -> String {
     if bytes.len() >= 2 && bytes[0] == 0xFE && bytes[1] == 0xFF {
         let u16s: Vec<u16> = bytes[2..]
-            .chunks_exact(2)
-            .map(|c| u16::from_be_bytes([c[0], c[1]]))
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|&[hi, lo]| u16::from_be_bytes([hi, lo]))
             .collect();
         return String::from_utf16_lossy(&u16s);
     }
@@ -433,7 +435,11 @@ fn validate_save_request(req: &SavePdfRequest) -> Result<(), String> {
         if !im.width.is_finite() || !im.height.is_finite() || im.width <= 0.0 || im.height <= 0.0 {
             return Err("Dimensions d'affichage d'image invalides.".to_string());
         }
-        if im.pixel_width == 0 || im.pixel_height == 0 || im.pixel_width > 16_384 || im.pixel_height > 16_384 {
+        if im.pixel_width == 0
+            || im.pixel_height == 0
+            || im.pixel_width > 16_384
+            || im.pixel_height > 16_384
+        {
             return Err("Dimensions en pixels d'image hors limites.".to_string());
         }
     }
@@ -550,7 +556,7 @@ fn has_non_winansi_chars(text: &str) -> bool {
             return false;
         }
         let encoded = encode_winansi(&ch.to_string());
-        encoded == [b'?'] && ch != '?'
+        encoded == *b"?" && ch != '?'
     })
 }
 
@@ -614,27 +620,31 @@ fn apply_redactions_to_page(
         .and_then(|d| d.get(b"Annots").ok())
         .and_then(|o| match o {
             Object::Array(a) => Some(a.clone()),
-            Object::Reference(id) => doc.get_object(*id).ok().and_then(|x| x.as_array().ok()).cloned(),
+            Object::Reference(id) => doc
+                .get_object(*id)
+                .ok()
+                .and_then(|x| x.as_array().ok())
+                .cloned(),
             _ => None,
         });
 
     if let Some(arr) = annots_refs {
         let mut kept: Vec<Object> = Vec::with_capacity(arr.len());
         for obj in arr {
-            let intersects = obj
-                .as_reference()
-                .ok()
-                .and_then(|id| {
-                    let rect = doc
-                        .get_object(id)
-                        .ok()
-                        .and_then(|o| o.as_dict().ok())
-                        .and_then(extract_rect)?;
-                    let hit = redactions.iter().any(|r| {
-                        rect[2] >= r.x && rect[0] <= r.x + r.width && rect[3] >= r.y && rect[1] <= r.y + r.height
-                    });
-                    Some((id, hit))
+            let intersects = obj.as_reference().ok().and_then(|id| {
+                let rect = doc
+                    .get_object(id)
+                    .ok()
+                    .and_then(|o| o.as_dict().ok())
+                    .and_then(extract_rect)?;
+                let hit = redactions.iter().any(|r| {
+                    rect[2] >= r.x
+                        && rect[0] <= r.x + r.width
+                        && rect[3] >= r.y
+                        && rect[1] <= r.y + r.height
                 });
+                Some((id, hit))
+            });
             match intersects {
                 Some((id, true)) => {
                     removed_annot_ids.insert(id);
@@ -704,9 +714,18 @@ fn apply_redactions_to_page(
     let overlay_bytes = Content { operations: ops }
         .encode()
         .map_err(|e| format!("Erreur d'encodage du flux de caviardage: {e}"))?;
-    let prefix_id = doc.add_object(Object::Stream(Stream::new(Dictionary::new(), b"q\n".to_vec())));
-    let suffix_id = doc.add_object(Object::Stream(Stream::new(Dictionary::new(), b"\nQ\n".to_vec())));
-    let overlay_id = doc.add_object(Object::Stream(Stream::new(Dictionary::new(), overlay_bytes)));
+    let prefix_id = doc.add_object(Object::Stream(Stream::new(
+        Dictionary::new(),
+        b"q\n".to_vec(),
+    )));
+    let suffix_id = doc.add_object(Object::Stream(Stream::new(
+        Dictionary::new(),
+        b"\nQ\n".to_vec(),
+    )));
+    let overlay_id = doc.add_object(Object::Stream(Stream::new(
+        Dictionary::new(),
+        overlay_bytes,
+    )));
 
     let existing_contents = doc
         .get_object(page_id)
@@ -811,7 +830,10 @@ fn resolve_full_field_name(doc: &Document, dict: &Dictionary) -> String {
             if let Ok(Object::String(bytes, _)) = pdict.get(b"T") {
                 parts.push(decode_pdf_string(bytes));
             }
-            cur_parent = pdict.get(b"Parent").ok().and_then(|o| o.as_reference().ok());
+            cur_parent = pdict
+                .get(b"Parent")
+                .ok()
+                .and_then(|o| o.as_reference().ok());
         } else {
             break;
         }
@@ -820,7 +842,11 @@ fn resolve_full_field_name(doc: &Document, dict: &Dictionary) -> String {
     parts.join(".")
 }
 
-fn resolve_inherited_obj<'a>(doc: &'a Document, dict: &'a Dictionary, key: &[u8]) -> Option<&'a Object> {
+fn resolve_inherited_obj<'a>(
+    doc: &'a Document,
+    dict: &'a Dictionary,
+    key: &[u8],
+) -> Option<&'a Object> {
     if let Ok(v) = dict.get(key) {
         return Some(v);
     }
@@ -1269,13 +1295,19 @@ fn strip_text_operators_in_zones(
         return (stripped, false);
     }
 
-    let rewritten_bytes = match (Content { operations: new_ops }).encode() {
+    let rewritten_bytes = match (Content {
+        operations: new_ops,
+    })
+    .encode()
+    {
         Ok(b) => b,
         Err(_) => return (vec![false; edits.len()], false),
     };
 
-    let cleaned_stream_id =
-        doc.add_object(Object::Stream(Stream::new(Dictionary::new(), rewritten_bytes)));
+    let cleaned_stream_id = doc.add_object(Object::Stream(Stream::new(
+        Dictionary::new(),
+        rewritten_bytes,
+    )));
     if let Ok(Object::Dictionary(page_dict)) = doc.get_object_mut(page_id) {
         page_dict.set("Contents", Object::Reference(cleaned_stream_id));
     }
@@ -1412,9 +1444,18 @@ fn apply_text_edits_to_page(
         .encode()
         .map_err(|e| format!("Erreur d'encodage du flux PDF: {e}"))?;
 
-    let prefix_id = doc.add_object(Object::Stream(Stream::new(Dictionary::new(), b"q\n".to_vec())));
-    let suffix_id = doc.add_object(Object::Stream(Stream::new(Dictionary::new(), b"\nQ\n".to_vec())));
-    let overlay_id = doc.add_object(Object::Stream(Stream::new(Dictionary::new(), overlay_bytes)));
+    let prefix_id = doc.add_object(Object::Stream(Stream::new(
+        Dictionary::new(),
+        b"q\n".to_vec(),
+    )));
+    let suffix_id = doc.add_object(Object::Stream(Stream::new(
+        Dictionary::new(),
+        b"\nQ\n".to_vec(),
+    )));
+    let overlay_id = doc.add_object(Object::Stream(Stream::new(
+        Dictionary::new(),
+        overlay_bytes,
+    )));
 
     let existing_contents = {
         let page_dict = doc
@@ -1560,7 +1601,10 @@ fn apply_annotations_to_page(
 
         let (r, g, b) = parse_hex_color(&hl.color_hex);
         ops.push(Operation::new("q", vec![]));
-        ops.push(Operation::new("gs", vec![Object::Name(gs_name.into_bytes())]));
+        ops.push(Operation::new(
+            "gs",
+            vec![Object::Name(gs_name.into_bytes())],
+        ));
         ops.push(Operation::new(
             "rg",
             vec![
@@ -1621,7 +1665,8 @@ fn apply_annotations_to_page(
     }
 
     // 3. Images & Signatures (JPEG /DCTDecode natif ou RGB + SMask alpha, avec déduplication et vérification taille)
-    let mut image_xobj_cache: HashMap<(Option<&str>, &str, Option<&str>), ObjectId> = HashMap::new();
+    let mut image_xobj_cache: HashMap<(Option<&str>, &str, Option<&str>), ObjectId> =
+        HashMap::new();
     for (idx, img) in images.iter().enumerate() {
         if img.pixel_width == 0 || img.pixel_height == 0 || img.width <= 0.0 || img.height <= 0.0 {
             continue;
@@ -1675,7 +1720,9 @@ fn apply_annotations_to_page(
                     .checked_mul(img.pixel_height as usize)
                     .ok_or_else(|| "Débordement de taille de masque alpha.".to_string())?;
                 if alpha_bytes.len() != expected_alpha {
-                    return Err("Taille du masque alpha incohérente avec les dimensions.".to_string());
+                    return Err(
+                        "Taille du masque alpha incohérente avec les dimensions.".to_string()
+                    );
                 }
                 let mut smask_dict = Dictionary::new();
                 smask_dict.set("Type", Object::Name(b"XObject".to_vec()));
@@ -1724,7 +1771,10 @@ fn apply_annotations_to_page(
                 Object::Real(img.y as f64),
             ],
         ));
-        ops.push(Operation::new("Do", vec![Object::Name(im_name.into_bytes())]));
+        ops.push(Operation::new(
+            "Do",
+            vec![Object::Name(im_name.into_bytes())],
+        ));
         ops.push(Operation::new("Q", vec![]));
     }
 
@@ -1734,9 +1784,18 @@ fn apply_annotations_to_page(
         .encode()
         .map_err(|e| format!("Erreur d'encodage du flux d'annotations: {e}"))?;
 
-    let prefix_id = doc.add_object(Object::Stream(Stream::new(Dictionary::new(), b"q\n".to_vec())));
-    let suffix_id = doc.add_object(Object::Stream(Stream::new(Dictionary::new(), b"\nQ\n".to_vec())));
-    let overlay_id = doc.add_object(Object::Stream(Stream::new(Dictionary::new(), overlay_bytes)));
+    let prefix_id = doc.add_object(Object::Stream(Stream::new(
+        Dictionary::new(),
+        b"q\n".to_vec(),
+    )));
+    let suffix_id = doc.add_object(Object::Stream(Stream::new(
+        Dictionary::new(),
+        b"\nQ\n".to_vec(),
+    )));
+    let overlay_id = doc.add_object(Object::Stream(Stream::new(
+        Dictionary::new(),
+        overlay_bytes,
+    )));
 
     let existing_contents = {
         let page_dict = doc
@@ -2163,7 +2222,8 @@ fn load_and_decrypt_bytes(
                 })?;
             if doc.is_encrypted() {
                 return Err(
-                    "PASSWORD_REQUIRED: Ce fichier PDF est protégé par un mot de passe.".to_string(),
+                    "PASSWORD_REQUIRED: Ce fichier PDF est protégé par un mot de passe."
+                        .to_string(),
                 );
             }
             let (was_enc, perms) = match &doc.encryption_state {
@@ -2246,7 +2306,10 @@ pub fn save_document_from_session(
     let pages = doc.get_pages();
     let mut edits_by_page: HashMap<u32, Vec<&TextEditOp>> = HashMap::new();
     for edit in &req.text_edits {
-        edits_by_page.entry(edit.page_number).or_default().push(edit);
+        edits_by_page
+            .entry(edit.page_number)
+            .or_default()
+            .push(edit);
     }
 
     let mut needs_prune = req.optimize;
@@ -2276,9 +2339,18 @@ pub fn save_document_from_session(
         img_by_page.entry(im.page_number).or_default().push(im);
     }
     for (&page_num, &page_id) in &pages {
-        let hls = hl_by_page.get(&page_num).map(|v| v.as_slice()).unwrap_or(&[]);
-        let drs = draw_by_page.get(&page_num).map(|v| v.as_slice()).unwrap_or(&[]);
-        let ims = img_by_page.get(&page_num).map(|v| v.as_slice()).unwrap_or(&[]);
+        let hls = hl_by_page
+            .get(&page_num)
+            .map(|v| v.as_slice())
+            .unwrap_or(&[]);
+        let drs = draw_by_page
+            .get(&page_num)
+            .map(|v| v.as_slice())
+            .unwrap_or(&[]);
+        let ims = img_by_page
+            .get(&page_num)
+            .map(|v| v.as_slice())
+            .unwrap_or(&[]);
         if !hls.is_empty() || !drs.is_empty() || !ims.is_empty() {
             apply_annotations_to_page(&mut doc, page_id, hls, drs, ims)?;
         }
@@ -2543,8 +2615,8 @@ pub fn save_pdf_document(req: SavePdfRequest) -> Result<SavePdfResult, String> {
     crate::path_registry::validate_pdf_file_path(Path::new(&req.source_path))?;
     crate::path_registry::validate_pdf_file_path(Path::new(&req.output_path))?;
 
-    let source_bytes = fs::read(&req.source_path)
-        .map_err(|e| format!("Impossible de lire le PDF source: {e}"))?;
+    let source_bytes =
+        fs::read(&req.source_path).map_err(|e| format!("Impossible de lire le PDF source: {e}"))?;
     let previous_size_bytes = source_bytes.len() as u64;
 
     let (mut doc, was_encrypted, orig_perms) =
@@ -2554,7 +2626,10 @@ pub fn save_pdf_document(req: SavePdfRequest) -> Result<SavePdfResult, String> {
     let pages = doc.get_pages();
     let mut edits_by_page: HashMap<u32, Vec<&TextEditOp>> = HashMap::new();
     for edit in &req.text_edits {
-        edits_by_page.entry(edit.page_number).or_default().push(edit);
+        edits_by_page
+            .entry(edit.page_number)
+            .or_default()
+            .push(edit);
     }
 
     let mut needs_prune = req.optimize;
@@ -2585,9 +2660,18 @@ pub fn save_pdf_document(req: SavePdfRequest) -> Result<SavePdfResult, String> {
         img_by_page.entry(im.page_number).or_default().push(im);
     }
     for (&page_num, &page_id) in &pages {
-        let hls = hl_by_page.get(&page_num).map(|v| v.as_slice()).unwrap_or(&[]);
-        let drs = draw_by_page.get(&page_num).map(|v| v.as_slice()).unwrap_or(&[]);
-        let ims = img_by_page.get(&page_num).map(|v| v.as_slice()).unwrap_or(&[]);
+        let hls = hl_by_page
+            .get(&page_num)
+            .map(|v| v.as_slice())
+            .unwrap_or(&[]);
+        let drs = draw_by_page
+            .get(&page_num)
+            .map(|v| v.as_slice())
+            .unwrap_or(&[]);
+        let ims = img_by_page
+            .get(&page_num)
+            .map(|v| v.as_slice())
+            .unwrap_or(&[]);
         if !hls.is_empty() || !drs.is_empty() || !ims.is_empty() {
             apply_annotations_to_page(&mut doc, page_id, hls, drs, ims)?;
         }
@@ -2805,15 +2889,17 @@ fn save_doc_atomic(doc: &mut Document, output_path: &str) -> Result<(), String> 
 
     if let Err(e) = fs::rename(&tmp_path, out) {
         let _ = fs::remove_file(&tmp_path);
-        return Err(format!("Erreur lors de la finalisation du fichier PDF: {e}"));
+        return Err(format!(
+            "Erreur lors de la finalisation du fichier PDF: {e}"
+        ));
     }
     Ok(())
 }
 
 fn load_source(path: &str, password: Option<&str>) -> Result<Document, String> {
     check_file_size_limit(path)?;
-    let bytes =
-        fs::read(path).map_err(|e| format!("Impossible de lire « {} » : {e}", file_name_of(path)))?;
+    let bytes = fs::read(path)
+        .map_err(|e| format!("Impossible de lire « {} » : {e}", file_name_of(path)))?;
     load_and_decrypt_bytes(&bytes, password)
         .map(|(doc, _, _)| doc)
         .map_err(|e| {
@@ -3001,7 +3087,10 @@ pub fn merge_pdf_documents(
             Ok(Object::Array(a)) => a.clone(),
             _ => Vec::new(),
         };
-        let count = root.get(b"Count").and_then(|o| o.as_i64()).unwrap_or(kids.len() as i64);
+        let count = root
+            .get(b"Count")
+            .and_then(|o| o.as_i64())
+            .unwrap_or(kids.len() as i64);
         let added = added_kids.len() as i64;
         kids.extend(added_kids);
         root.set("Kids", Object::Array(kids));
@@ -3038,7 +3127,11 @@ pub fn parse_page_ranges(spec: &str, total: u32) -> Result<Vec<u32>, String> {
             Some((s, e)) => {
                 let (s, e) = (s.trim(), e.trim());
                 let start = if s.is_empty() { 1 } else { parse_num(s, part)? };
-                let end = if e.is_empty() { total } else { parse_num(e, part)? };
+                let end = if e.is_empty() {
+                    total
+                } else {
+                    parse_num(e, part)?
+                };
                 (start, end)
             }
             None => {
@@ -3184,10 +3277,16 @@ fn build_extracted_document(source: &Document, pages: &[u32]) -> Result<Document
     pages_dict.set("Type", Object::Name(b"Pages".to_vec()));
     pages_dict.set(
         "Kids",
-        Object::Array(selected_ids.iter().map(|&id| Object::Reference(id)).collect()),
+        Object::Array(
+            selected_ids
+                .iter()
+                .map(|&id| Object::Reference(id))
+                .collect(),
+        ),
     );
     pages_dict.set("Count", Object::Integer(selected_ids.len() as i64));
-    out.objects.insert(pages_root, Object::Dictionary(pages_dict));
+    out.objects
+        .insert(pages_root, Object::Dictionary(pages_dict));
 
     let mut catalog = Dictionary::new();
     catalog.set("Type", Object::Name(b"Catalog".to_vec()));
@@ -3329,7 +3428,10 @@ fn page_media_box(doc: &Document, page_id: ObjectId) -> [f64; 4] {
     [0.0, 0.0, 595.0, 842.0]
 }
 
-fn flatten_pages_tree_with_order(doc: &mut Document, ordered_page_ids: Vec<ObjectId>) -> Result<(), String> {
+fn flatten_pages_tree_with_order(
+    doc: &mut Document,
+    ordered_page_ids: Vec<ObjectId>,
+) -> Result<(), String> {
     let pages_root_id = doc
         .catalog()
         .map_err(|e| format!("Catalogue PDF invalide: {e}"))?
@@ -3345,7 +3447,12 @@ fn flatten_pages_tree_with_order(doc: &mut Document, ordered_page_ids: Vec<Objec
     if let Ok(Object::Dictionary(root)) = doc.get_object_mut(pages_root_id) {
         root.set(
             "Kids",
-            Object::Array(ordered_page_ids.iter().map(|&id| Object::Reference(id)).collect()),
+            Object::Array(
+                ordered_page_ids
+                    .iter()
+                    .map(|&id| Object::Reference(id))
+                    .collect(),
+            ),
         );
         root.set("Count", Object::Integer(ordered_page_ids.len() as i64));
     }
@@ -3483,7 +3590,8 @@ fn insert_image_page_in_doc(
     };
     let content_id = doc.add_object(Stream::new(
         Dictionary::new(),
-        ops.encode().map_err(|e| format!("Encodage contenu image: {e}"))?,
+        ops.encode()
+            .map_err(|e| format!("Encodage contenu image: {e}"))?,
     ));
 
     let mut page_dict = Dictionary::new();
@@ -3670,16 +3778,29 @@ fn decorate_pages_in_doc(
                 .replace("{total}", &total.to_string());
             let enc = encode_winansi(&text);
             ops.push(Operation::new("BT", vec![]));
-            ops.push(Operation::new("rg", vec![Object::Real(0.35), Object::Real(0.35), Object::Real(0.4)]));
-            ops.push(Operation::new("Tf", vec![Object::Name(font_bytes.clone()), Object::Real(9.5)]));
+            ops.push(Operation::new(
+                "rg",
+                vec![Object::Real(0.35), Object::Real(0.35), Object::Real(0.4)],
+            ));
+            ops.push(Operation::new(
+                "Tf",
+                vec![Object::Name(font_bytes.clone()), Object::Real(9.5)],
+            ));
             ops.push(Operation::new(
                 "Tm",
                 vec![
-                    Object::Real(1.0), Object::Real(0.0), Object::Real(0.0), Object::Real(1.0),
-                    Object::Real(mb[0] + 36.0), Object::Real(mb[3] - 24.0),
+                    Object::Real(1.0),
+                    Object::Real(0.0),
+                    Object::Real(0.0),
+                    Object::Real(1.0),
+                    Object::Real(mb[0] + 36.0),
+                    Object::Real(mb[3] - 24.0),
                 ],
             ));
-            ops.push(Operation::new("Tj", vec![Object::String(enc, StringFormat::Literal)]));
+            ops.push(Operation::new(
+                "Tj",
+                vec![Object::String(enc, StringFormat::Literal)],
+            ));
             ops.push(Operation::new("ET", vec![]));
         }
 
@@ -3695,16 +3816,29 @@ fn decorate_pages_in_doc(
         if !footer_str.trim().is_empty() {
             let enc = encode_winansi(&footer_str);
             ops.push(Operation::new("BT", vec![]));
-            ops.push(Operation::new("rg", vec![Object::Real(0.35), Object::Real(0.35), Object::Real(0.4)]));
-            ops.push(Operation::new("Tf", vec![Object::Name(font_bytes.clone()), Object::Real(9.5)]));
+            ops.push(Operation::new(
+                "rg",
+                vec![Object::Real(0.35), Object::Real(0.35), Object::Real(0.4)],
+            ));
+            ops.push(Operation::new(
+                "Tf",
+                vec![Object::Name(font_bytes.clone()), Object::Real(9.5)],
+            ));
             ops.push(Operation::new(
                 "Tm",
                 vec![
-                    Object::Real(1.0), Object::Real(0.0), Object::Real(0.0), Object::Real(1.0),
-                    Object::Real(mb[0] + 36.0), Object::Real(mb[1] + 18.0),
+                    Object::Real(1.0),
+                    Object::Real(0.0),
+                    Object::Real(0.0),
+                    Object::Real(1.0),
+                    Object::Real(mb[0] + 36.0),
+                    Object::Real(mb[1] + 18.0),
                 ],
             ));
-            ops.push(Operation::new("Tj", vec![Object::String(enc, StringFormat::Literal)]));
+            ops.push(Operation::new(
+                "Tj",
+                vec![Object::String(enc, StringFormat::Literal)],
+            ));
             ops.push(Operation::new("ET", vec![]));
         }
 
@@ -3716,16 +3850,29 @@ fn decorate_pages_in_doc(
             ops.push(Operation::new("q", vec![]));
             ops.push(Operation::new("gs", vec![Object::Name(gs)]));
             ops.push(Operation::new("BT", vec![]));
-            ops.push(Operation::new("rg", vec![Object::Real(0.6), Object::Real(0.1), Object::Real(0.1)]));
-            ops.push(Operation::new("Tf", vec![Object::Name(font_bytes), Object::Real(48.0)]));
+            ops.push(Operation::new(
+                "rg",
+                vec![Object::Real(0.6), Object::Real(0.1), Object::Real(0.1)],
+            ));
+            ops.push(Operation::new(
+                "Tf",
+                vec![Object::Name(font_bytes), Object::Real(48.0)],
+            ));
             ops.push(Operation::new(
                 "Tm",
                 vec![
-                    Object::Real(c), Object::Real(s), Object::Real(-s), Object::Real(c),
-                    Object::Real(mb[0] + w * 0.22), Object::Real(mb[1] + h * 0.32),
+                    Object::Real(c),
+                    Object::Real(s),
+                    Object::Real(-s),
+                    Object::Real(c),
+                    Object::Real(mb[0] + w * 0.22),
+                    Object::Real(mb[1] + h * 0.32),
                 ],
             ));
-            ops.push(Operation::new("Tj", vec![Object::String(enc, StringFormat::Literal)]));
+            ops.push(Operation::new(
+                "Tj",
+                vec![Object::String(enc, StringFormat::Literal)],
+            ));
             ops.push(Operation::new("ET", vec![]));
             ops.push(Operation::new("Q", vec![]));
         }
@@ -3744,7 +3891,9 @@ pub fn apply_page_tool_to_session(
 ) -> Result<(OpenDocumentSession, DocumentMetaSummary), String> {
     let mut doc = session.doc.clone();
     match action {
-        PageToolAction::InsertBlank { after_page } => insert_blank_page_in_doc(&mut doc, after_page)?,
+        PageToolAction::InsertBlank { after_page } => {
+            insert_blank_page_in_doc(&mut doc, after_page)?
+        }
         PageToolAction::Duplicate { page_number } => duplicate_page_in_doc(&mut doc, page_number)?,
         PageToolAction::InsertImagePage {
             after_page,
@@ -3794,7 +3943,14 @@ pub fn apply_page_tool_to_session(
             footer,
             watermark,
             page_numbers,
-        } => decorate_pages_in_doc(&mut doc, &ranges, &header, &footer, &watermark, page_numbers)?,
+        } => decorate_pages_in_doc(
+            &mut doc,
+            &ranges,
+            &header,
+            &footer,
+            &watermark,
+            page_numbers,
+        )?,
     }
 
     let mut display_bytes = Vec::new();
@@ -3881,7 +4037,9 @@ pub fn deduplicate_image_xobjects(doc: &mut Document) -> usize {
         let key = (fnv1a_64(&s.content), s.content.len(), w, h);
         if let Some(&canon) = seen.get(&key) {
             if let Some(Object::Stream(canon_s)) = doc.objects.get(&canon) {
-                if canon_s.content == s.content && canon_s.dict.get(b"Filter").ok() == s.dict.get(b"Filter").ok() {
+                if canon_s.content == s.content
+                    && canon_s.dict.get(b"Filter").ok() == s.dict.get(b"Filter").ok()
+                {
                     replacements.insert(oid, canon);
                 }
             }
@@ -3952,10 +4110,18 @@ pub fn optimize_embedded_images(doc: &mut Document, preset: &str) -> usize {
         if !is_img || s.dict.has(b"SMask") || s.dict.has(b"Mask") {
             continue;
         }
-        if s.dict.get(b"ImageMask").and_then(|o| o.as_bool()).unwrap_or(false) {
+        if s.dict
+            .get(b"ImageMask")
+            .and_then(|o| o.as_bool())
+            .unwrap_or(false)
+        {
             continue;
         }
-        let bpc = s.dict.get(b"BitsPerComponent").and_then(|o| o.as_i64()).unwrap_or(8);
+        let bpc = s
+            .dict
+            .get(b"BitsPerComponent")
+            .and_then(|o| o.as_i64())
+            .unwrap_or(8);
         if bpc != 8 {
             continue;
         }
@@ -4037,11 +4203,13 @@ pub fn optimize_embedded_images(doc: &mut Document, preset: &str) -> usize {
             if final_gray {
                 let luma = resized.to_luma8();
                 let mut enc = JpegEncoder::new_with_quality(&mut out_buf, quality);
-                enc.encode(luma.as_raw(), new_w, new_h, image::ExtendedColorType::L8).ok()?;
+                enc.encode(luma.as_raw(), new_w, new_h, image::ExtendedColorType::L8)
+                    .ok()?;
             } else {
                 let rgb = resized.to_rgb8();
                 let mut enc = JpegEncoder::new_with_quality(&mut out_buf, quality);
-                enc.encode(rgb.as_raw(), new_w, new_h, image::ExtendedColorType::Rgb8).ok()?;
+                enc.encode(rgb.as_raw(), new_w, new_h, image::ExtendedColorType::Rgb8)
+                    .ok()?;
             }
 
             // N'applique que si la taille diminue effectivement
@@ -4065,7 +4233,11 @@ pub fn optimize_embedded_images(doc: &mut Document, preset: &str) -> usize {
             s.dict.set("Height", Object::Integer(res.new_h as i64));
             s.dict.set(
                 "ColorSpace",
-                Object::Name(if res.is_gray { b"DeviceGray".to_vec() } else { b"DeviceRGB".to_vec() }),
+                Object::Name(if res.is_gray {
+                    b"DeviceGray".to_vec()
+                } else {
+                    b"DeviceRGB".to_vec()
+                }),
             );
             s.dict.set("BitsPerComponent", Object::Integer(8));
             s.dict.set("Filter", Object::Name(b"DCTDecode".to_vec()));
@@ -4130,7 +4302,13 @@ mod tests {
                 Operation::new("BT", vec![]),
                 Operation::new("Tf", vec![Object::Name(b"F1".to_vec()), Object::Real(14.0)]),
                 Operation::new("Td", vec![Object::Real(72.0), Object::Real(720.0)]),
-                Operation::new("Tj", vec![Object::String(b"Bonjour PDF".to_vec(), StringFormat::Literal)]),
+                Operation::new(
+                    "Tj",
+                    vec![Object::String(
+                        b"Bonjour PDF".to_vec(),
+                        StringFormat::Literal,
+                    )],
+                ),
                 Operation::new("ET", vec![]),
             ],
         };
@@ -4141,8 +4319,14 @@ mod tests {
         widget.set("Type", Object::Name(b"Annot".to_vec()));
         widget.set("Subtype", Object::Name(b"Widget".to_vec()));
         widget.set("FT", Object::Name(b"Tx".to_vec()));
-        widget.set("T", Object::String(b"nom_client".to_vec(), StringFormat::Literal));
-        widget.set("V", Object::String(b"Initial".to_vec(), StringFormat::Literal));
+        widget.set(
+            "T",
+            Object::String(b"nom_client".to_vec(), StringFormat::Literal),
+        );
+        widget.set(
+            "V",
+            Object::String(b"Initial".to_vec(), StringFormat::Literal),
+        );
         widget.set(
             "Rect",
             Object::Array(vec![
@@ -4509,10 +4693,7 @@ mod tests {
         create_sample_pdf(&src_s);
 
         // Mini image 2x2 pixels RGB + alpha
-        let rgb = vec![
-            255, 0, 0, 0, 255, 0,
-            0, 0, 255, 17, 24, 39,
-        ];
+        let rgb = vec![255, 0, 0, 0, 255, 0, 0, 0, 255, 17, 24, 39];
         let alpha = vec![255, 200, 128, 255];
 
         let saved = save_pdf_document(SavePdfRequest {
@@ -4559,7 +4740,9 @@ mod tests {
             image_preset: None,
             security: None,
         })
-        .expect("Sauvegarde avec annotations (surlignage + dessin + image/signature) devrait réussir");
+        .expect(
+            "Sauvegarde avec annotations (surlignage + dessin + image/signature) devrait réussir",
+        );
 
         assert_eq!(saved.page_count, 1);
 
@@ -4573,7 +4756,10 @@ mod tests {
             Object::Dictionary(d) => d,
             _ => panic!("Resources invalides"),
         };
-        assert!(res_dict.has(b"ExtGState"), "ExtGState de surlignage manquant");
+        assert!(
+            res_dict.has(b"ExtGState"),
+            "ExtGState de surlignage manquant"
+        );
         assert!(res_dict.has(b"XObject"), "XObject image/signature manquant");
 
         let _ = fs::remove_file(src);
@@ -4611,14 +4797,24 @@ mod tests {
         // 1. Fusion A (2 pages) + B (1 page avec formulaire)
         let payload = merge_pdf_documents(
             &[
-                MergeSource { path: a.clone(), password: None },
-                MergeSource { path: b.clone(), password: None },
+                MergeSource {
+                    path: a.clone(),
+                    password: None,
+                },
+                MergeSource {
+                    path: b.clone(),
+                    password: None,
+                },
             ],
             &merged,
         )
         .expect("La fusion devrait réussir");
         assert_eq!(payload.page_count, 3);
-        assert_eq!(payload.form_fields.len(), 1, "Le champ AcroForm de B doit être conservé");
+        assert_eq!(
+            payload.form_fields.len(),
+            1,
+            "Le champ AcroForm de B doit être conservé"
+        );
 
         let doc = Document::load(&merged).unwrap();
         assert!(doc.extract_text(&[1]).unwrap().contains("PAGE_MARKER_1"));
@@ -4634,23 +4830,29 @@ mod tests {
         assert!(ex.extract_text(&[2]).unwrap().contains("PAGE_MARKER_1"));
 
         // 3. Découpage : un fichier par page
-        let split = extract_pdf_pages(
-            &merged,
-            None,
-            "1-3",
-            "split",
-            &split_dir.to_string_lossy(),
-        )
-        .expect("Le découpage devrait réussir");
+        let split = extract_pdf_pages(&merged, None, "1-3", "split", &split_dir.to_string_lossy())
+            .expect("Le découpage devrait réussir");
         assert_eq!(split.output_paths.len(), 3);
         for (i, path) in split.output_paths.iter().enumerate() {
             let d = Document::load(path).unwrap();
-            assert_eq!(d.get_pages().len(), 1, "page {} : un seul feuillet attendu", i + 1);
+            assert_eq!(
+                d.get_pages().len(),
+                1,
+                "page {} : un seul feuillet attendu",
+                i + 1
+            );
         }
         assert!(split.output_paths[0].ends_with("merged_page_1.pdf"));
 
         // 4. Moins de deux fichiers -> erreur
-        assert!(merge_pdf_documents(&[MergeSource { path: a.clone(), password: None }], &merged).is_err());
+        assert!(merge_pdf_documents(
+            &[MergeSource {
+                path: a.clone(),
+                password: None
+            }],
+            &merged
+        )
+        .is_err());
 
         let _ = fs::remove_dir_all(&dir);
     }
@@ -4690,7 +4892,10 @@ mod tests {
         });
 
         assert!(res.is_err(), "Écrire hors d'un .pdf doit être refusé");
-        assert!(bystander.exists(), "Le fichier non-PDF existant ne doit jamais être supprimé");
+        assert!(
+            bystander.exists(),
+            "Le fichier non-PDF existant ne doit jamais être supprimé"
+        );
         assert_eq!(fs::read(&bystander).unwrap(), b"NE PAS SUPPRIMER");
 
         let _ = fs::remove_dir_all(&dir);
@@ -4750,11 +4955,20 @@ mod tests {
         })
         .expect("Remplacement texte devrait réussir");
 
-        assert!(saved1.warnings.is_empty(), "Aucun repli ne doit être déclenché");
+        assert!(
+            saved1.warnings.is_empty(),
+            "Aucun repli ne doit être déclenché"
+        );
         let doc1 = Document::load(&out1).unwrap();
         let text1 = doc1.extract_text(&[1]).unwrap();
-        assert!(!text1.contains("Bonjour PDF"), "L'ancien texte ne doit plus être extrait");
-        assert!(text1.contains("Nouveau Texte"), "Le nouveau texte doit être présent");
+        assert!(
+            !text1.contains("Bonjour PDF"),
+            "L'ancien texte ne doit plus être extrait"
+        );
+        assert!(
+            text1.contains("Nouveau Texte"),
+            "Le nouveau texte doit être présent"
+        );
         let raw1 = fs::read(&out1).unwrap();
         assert!(
             !bytes_contain(&raw1, b"Bonjour PDF"),
@@ -4841,7 +5055,11 @@ mod tests {
         })
         .expect("Repli devrait réussir avec avertissement");
 
-        assert_eq!(saved3.warnings.len(), 1, "Un avertissement de repli doit être renvoyé");
+        assert_eq!(
+            saved3.warnings.len(),
+            1,
+            "Un avertissement de repli doit être renvoyé"
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }
@@ -4908,9 +5126,18 @@ mod tests {
         // Injecte /Info complet (Creator, CreationDate, Producer) + flux XMP /Metadata
         let mut doc = Document::load(&src).unwrap();
         let mut info = Dictionary::new();
-        info.set("Title", Object::String(b"Secret Title".to_vec(), StringFormat::Literal));
-        info.set("Creator", Object::String(b"SecretTool".to_vec(), StringFormat::Literal));
-        info.set("CreationDate", Object::String(b"D:20261212000000Z".to_vec(), StringFormat::Literal));
+        info.set(
+            "Title",
+            Object::String(b"Secret Title".to_vec(), StringFormat::Literal),
+        );
+        info.set(
+            "Creator",
+            Object::String(b"SecretTool".to_vec(), StringFormat::Literal),
+        );
+        info.set(
+            "CreationDate",
+            Object::String(b"D:20261212000000Z".to_vec(), StringFormat::Literal),
+        );
         let info_id = doc.add_object(Object::Dictionary(info));
         doc.trailer.set("Info", Object::Reference(info_id));
 
@@ -4919,7 +5146,8 @@ mod tests {
         xmp_dict.set("Subtype", Object::Name(b"XML".to_vec()));
         let xmp_stream = Stream::new(
             xmp_dict,
-            b"<?xpacket begin=''?><x:xmpmeta>XMP_SECRET_DATA</x:xmpmeta><?xpacket end='w'?>".to_vec(),
+            b"<?xpacket begin=''?><x:xmpmeta>XMP_SECRET_DATA</x:xmpmeta><?xpacket end='w'?>"
+                .to_vec(),
         );
         let xmp_id = doc.add_object(Object::Stream(xmp_stream));
         let cat_id = doc.trailer.get(b"Root").unwrap().as_reference().unwrap();
@@ -4953,7 +5181,10 @@ mod tests {
         .expect("Nettoyage complet des métadonnées devrait réussir");
 
         let cleaned = Document::load(&out).unwrap();
-        assert!(cleaned.trailer.get(b"Info").is_err(), "/Info doit être supprimé du trailer");
+        assert!(
+            cleaned.trailer.get(b"Info").is_err(),
+            "/Info doit être supprimé du trailer"
+        );
         assert!(
             cleaned.catalog().unwrap().get(b"Metadata").is_err(),
             "/Metadata (XMP) doit être supprimé du catalogue"
@@ -5046,12 +5277,24 @@ mod tests {
         })
         .expect("Réenregistrement en mode keep");
 
-        assert!(p2.is_encrypted, "La protection ne doit pas être perdue en mode Conserver");
+        assert!(
+            p2.is_encrypted,
+            "La protection ne doit pas être perdue en mode Conserver"
+        );
         assert!(p2.permissions.allow_print);
-        assert!(!p2.permissions.allow_copy, "La restriction de copie doit être conservée");
-        assert!(!p2.permissions.allow_modify, "La restriction de modification doit être conservée");
+        assert!(
+            !p2.permissions.allow_copy,
+            "La restriction de copie doit être conservée"
+        );
+        assert!(
+            !p2.permissions.allow_modify,
+            "La restriction de modification doit être conservée"
+        );
         assert!(p2.permissions.allow_annotate);
-        assert!(!p2.warnings.is_empty(), "Un avertissement doit signaler le nouveau mot de passe propriétaire");
+        assert!(
+            !p2.warnings.is_empty(),
+            "Un avertissement doit signaler le nouveau mot de passe propriétaire"
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }
@@ -5096,7 +5339,10 @@ mod tests {
         .expect("Sauvegarde avec backup");
 
         let bak = dir.join("contrat.bak.pdf");
-        assert!(bak.exists(), "contrat.bak.pdf doit être créé au premier enregistrement sur place");
+        assert!(
+            bak.exists(),
+            "contrat.bak.pdf doit être créé au premier enregistrement sur place"
+        );
         assert_eq!(fs::read(&bak).unwrap(), original_bytes);
 
         // 2. Verrouille la cible en accès exclusif sur Windows -> erreur renvoyée, cible intacte
@@ -5131,10 +5377,16 @@ mod tests {
                 image_preset: None,
                 security: None,
             });
-            assert!(err.is_err(), "L'écriture sur un fichier verrouillé doit échouer");
+            assert!(
+                err.is_err(),
+                "L'écriture sur un fichier verrouillé doit échouer"
+            );
             drop(_lock);
 
-            assert!(target.exists(), "Le fichier cible verrouillé doit toujours exister");
+            assert!(
+                target.exists(),
+                "Le fichier cible verrouillé doit toujours exister"
+            );
             assert_eq!(fs::read(&target).unwrap(), bytes_before_lock);
         }
 
@@ -5160,7 +5412,10 @@ mod tests {
         utf8_bom.extend_from_slice(unicode_str.as_bytes());
         let mut info = Dictionary::new();
         info.set("Title", Object::String(utf8_bom, StringFormat::Literal));
-        info.set("Producer", Object::String(b"OriginalProducer".to_vec(), StringFormat::Literal));
+        info.set(
+            "Producer",
+            Object::String(b"OriginalProducer".to_vec(), StringFormat::Literal),
+        );
         let info_id = doc.add_object(Object::Dictionary(info));
         doc.trailer.set("Info", Object::Reference(info_id));
         doc.save(&src).unwrap();
@@ -5286,7 +5541,10 @@ mod tests {
         let mut radio_parent = Dictionary::new();
         radio_parent.set("FT", Object::Name(b"Btn".to_vec()));
         radio_parent.set("Ff", Object::Integer(1 << 15)); // Radio flag
-        radio_parent.set("T", Object::String(b"couleur".to_vec(), StringFormat::Literal));
+        radio_parent.set(
+            "T",
+            Object::String(b"couleur".to_vec(), StringFormat::Literal),
+        );
         radio_parent.set(
             "Kids",
             Object::Array(vec![
@@ -5295,7 +5553,8 @@ mod tests {
                 Object::Reference(r3),
             ]),
         );
-        doc.objects.insert(radio_parent_id, Object::Dictionary(radio_parent));
+        doc.objects
+            .insert(radio_parent_id, Object::Dictionary(radio_parent));
 
         // Champ texte dupliqué sur 2 widgets
         let make_text_widget = |doc: &mut Document, y: f64| -> ObjectId {
@@ -5318,13 +5577,17 @@ mod tests {
         let tw2 = make_text_widget(&mut doc, 600.0);
         let mut text_parent = Dictionary::new();
         text_parent.set("FT", Object::Name(b"Tx".to_vec()));
-        text_parent.set("T", Object::String(b"ref_dossier".to_vec(), StringFormat::Literal));
+        text_parent.set(
+            "T",
+            Object::String(b"ref_dossier".to_vec(), StringFormat::Literal),
+        );
         text_parent.set("V", Object::String(b"OLD".to_vec(), StringFormat::Literal));
         text_parent.set(
             "Kids",
             Object::Array(vec![Object::Reference(tw1), Object::Reference(tw2)]),
         );
-        doc.objects.insert(text_parent_id, Object::Dictionary(text_parent));
+        doc.objects
+            .insert(text_parent_id, Object::Dictionary(text_parent));
 
         // Liste déroulante avec paires [export, affichage]
         let mut choice = Dictionary::new();
@@ -5360,8 +5623,14 @@ mod tests {
         let mut comment = Dictionary::new();
         comment.set("Type", Object::Name(b"Annot".to_vec()));
         comment.set("Subtype", Object::Name(b"Text".to_vec()));
-        comment.set("T", Object::String(b"couleur".to_vec(), StringFormat::Literal));
-        comment.set("Contents", Object::String(b"Note intacte".to_vec(), StringFormat::Literal));
+        comment.set(
+            "T",
+            Object::String(b"couleur".to_vec(), StringFormat::Literal),
+        );
+        comment.set(
+            "Contents",
+            Object::String(b"Note intacte".to_vec(), StringFormat::Literal),
+        );
         let comment_id = doc.add_object(Object::Dictionary(comment));
 
         let mut page1 = Dictionary::new();
@@ -5417,7 +5686,11 @@ mod tests {
 
         // Vérifie l'extraction des paires [export, label]
         let loaded = load_pdf_document(&src, None).unwrap();
-        let pays_field = loaded.form_fields.iter().find(|f| f.name == "pays").unwrap();
+        let pays_field = loaded
+            .form_fields
+            .iter()
+            .find(|f| f.name == "pays")
+            .unwrap();
         assert_eq!(pays_field.options.len(), 2);
         assert_eq!(pays_field.options[0].value, "FR");
         assert_eq!(pays_field.options[0].label, "France");
@@ -5498,7 +5771,10 @@ mod tests {
         // Vérifie que l'annotation de commentaire n'a pas reçu /V ni /AS
         let reloaded = Document::load(&out).unwrap();
         let cdict = reloaded.get_object(comment_id).unwrap().as_dict().unwrap();
-        assert!(cdict.get(b"V").is_err(), "L'annotation commentaire ne doit pas être touchée");
+        assert!(
+            cdict.get(b"V").is_err(),
+            "L'annotation commentaire ne doit pas être touchée"
+        );
         assert!(cdict.get(b"AS").is_err());
 
         let _ = fs::remove_dir_all(&dir);
@@ -5616,26 +5892,43 @@ mod tests {
             .values()
             .filter(|o| match o {
                 Object::Stream(s) => {
-                    s.dict.get(b"Filter").and_then(|f| f.as_name()).ok() == Some(b"DCTDecode".as_slice())
+                    s.dict.get(b"Filter").and_then(|f| f.as_name()).ok()
+                        == Some(b"DCTDecode".as_slice())
                 }
                 _ => false,
             })
             .count();
-        assert_eq!(dct_count, 1, "Les deux poses de la même image JPEG doivent partager 1 seul XObject /DCTDecode");
+        assert_eq!(
+            dct_count, 1,
+            "Les deux poses de la même image JPEG doivent partager 1 seul XObject /DCTDecode"
+        );
 
         // 5. Fusion de deux PDF contenant chacun un champ `nom_client` -> renommage en `nom_client#2`
         let src2 = dir.join("ok2.pdf").to_string_lossy().to_string();
-        let merged = dir.join("merged_conflict.pdf").to_string_lossy().to_string();
+        let merged = dir
+            .join("merged_conflict.pdf")
+            .to_string_lossy()
+            .to_string();
         create_sample_pdf(&src2);
         let merged_res = merge_pdf_documents(
             &[
-                MergeSource { path: src.clone(), password: None },
-                MergeSource { path: src2, password: None },
+                MergeSource {
+                    path: src.clone(),
+                    password: None,
+                },
+                MergeSource {
+                    path: src2,
+                    password: None,
+                },
             ],
             &merged,
         )
         .expect("Fusion avec champs en conflit");
-        let names: Vec<&str> = merged_res.form_fields.iter().map(|f| f.name.as_str()).collect();
+        let names: Vec<&str> = merged_res
+            .form_fields
+            .iter()
+            .map(|f| f.name.as_str())
+            .collect();
         assert!(names.contains(&"nom_client"));
         assert!(names.contains(&"nom_client#2"));
 
@@ -5657,7 +5950,10 @@ mod tests {
         let cat_id = doc.trailer.get(b"Root").unwrap().as_reference().unwrap();
         let mut js_action = Dictionary::new();
         js_action.set("S", Object::Name(b"JavaScript".to_vec()));
-        js_action.set("JS", Object::String(b"app.alert(1)".to_vec(), StringFormat::Literal));
+        js_action.set(
+            "JS",
+            Object::String(b"app.alert(1)".to_vec(), StringFormat::Literal),
+        );
         let js_id = doc.add_object(Object::Dictionary(js_action));
         let out_id = doc.add_object(Object::Dictionary(Dictionary::new()));
         if let Ok(Object::Dictionary(cat)) = doc.get_object_mut(cat_id) {
@@ -5708,10 +6004,16 @@ mod tests {
         })
         .expect("Caviardage + nettoyage profond devrait réussir");
 
-        assert!(saved.form_fields.is_empty(), "Le champ formulaire caviardé doit être supprimé");
+        assert!(
+            saved.form_fields.is_empty(),
+            "Le champ formulaire caviardé doit être supprimé"
+        );
         let reloaded = Document::load(&out).unwrap();
         let extracted = reloaded.extract_text(&[1]).unwrap_or_default();
-        assert!(!extracted.contains("Bonjour PDF"), "Le texte caviardé doit être introuvable");
+        assert!(
+            !extracted.contains("Bonjour PDF"),
+            "Le texte caviardé doit être introuvable"
+        );
         let raw = fs::read(&out).unwrap();
         assert!(!bytes_contain(&raw, b"Bonjour PDF"));
         assert!(!bytes_contain(&raw, b"app.alert"));
@@ -5821,7 +6123,13 @@ mod tests {
         )
         .unwrap();
         let p1 = session.doc.get_pages()[&1];
-        assert!(session.doc.get_object(p1).unwrap().as_dict().unwrap().has(b"CropBox"));
+        assert!(session
+            .doc
+            .get_object(p1)
+            .unwrap()
+            .as_dict()
+            .unwrap()
+            .has(b"CropBox"));
 
         // 4. Numérotation + filigrane
         let (session, _) = apply_page_tool_to_session(
@@ -5898,7 +6206,13 @@ mod tests {
         assert_eq!(reencoded, 1);
         let s = doc.get_object(img1).unwrap().as_stream().unwrap();
         assert!(s.dict.get(b"Width").unwrap().as_i64().unwrap() <= 800);
-        assert_eq!(s.dict.get(b"Filter").unwrap().as_name().unwrap(), b"DCTDecode");
-        assert!(s.content.len() < 100_000, "L'image 1200x900 RGB doit être fortement compressée en JPEG");
+        assert_eq!(
+            s.dict.get(b"Filter").unwrap().as_name().unwrap(),
+            b"DCTDecode"
+        );
+        assert!(
+            s.content.len() < 100_000,
+            "L'image 1200x900 RGB doit être fortement compressée en JPEG"
+        );
     }
 }

@@ -155,25 +155,19 @@ impl PathRegistry {
 
     /// Résout un jeton de document actif autorisé à être réenregistré sur place (`Ctrl+S`).
     pub fn resolve_writable_doc(&self, id: &str) -> Result<PathBuf, String> {
-        let path = self
-            .active_docs
-            .get(id)
-            .cloned()
-            .ok_or_else(|| "Accès refusé : ce document n'est pas autorisé en écriture.".to_string())?;
+        let path = self.active_docs.get(id).cloned().ok_or_else(|| {
+            "Accès refusé : ce document n'est pas autorisé en écriture.".to_string()
+        })?;
         validate_pdf_file_path(&path)?;
         Ok(path)
     }
 
     /// Résout un jeton de destination « Enregistrer sous ».
     pub fn resolve_save_target(&self, id: &str) -> Result<PathBuf, String> {
-        let path = self
-            .save_targets
-            .get(id)
-            .cloned()
-            .ok_or_else(|| {
-                "Accès refusé : destination d'enregistrement non approuvée par boîte de dialogue."
-                    .to_string()
-            })?;
+        let path = self.save_targets.get(id).cloned().ok_or_else(|| {
+            "Accès refusé : destination d'enregistrement non approuvée par boîte de dialogue."
+                .to_string()
+        })?;
         validate_pdf_file_path(&path)?;
         Ok(path)
     }

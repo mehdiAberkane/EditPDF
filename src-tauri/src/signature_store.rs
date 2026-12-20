@@ -105,7 +105,9 @@ mod dpapi {
             )
         };
         if ok == 0 {
-            return Err("Impossible de déchiffrer la bibliothèque de signatures (DPAPI).".to_string());
+            return Err(
+                "Impossible de déchiffrer la bibliothèque de signatures (DPAPI).".to_string(),
+            );
         }
         let out = unsafe {
             let slice = std::slice::from_raw_parts(data_out.pb_data, data_out.cb_data as usize);

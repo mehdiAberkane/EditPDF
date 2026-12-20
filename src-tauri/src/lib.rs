@@ -2,6 +2,7 @@ mod path_registry;
 mod pdf_engine;
 mod signature_store;
 
+use base64::Engine as _;
 use path_registry::{
     suggested_pdf_filename, validate_pdf_file_path, PathRegistry, PickedFileInfo, PickedFolderInfo,
 };
@@ -12,7 +13,6 @@ use pdf_engine::{
     MergeSource, OpenDocumentSession, PageOperation, PageToolAction, PdfMetadata,
     PdfSecurityOptions, RedactionOp, SavePdfRequest, TextEditOp,
 };
-use base64::Engine as _;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::fs;
@@ -78,13 +78,17 @@ fn now_unix_ms() -> u64 {
 
 /// Vérifie qu'un chemin est un fichier ordinaire contenant l'en-tête `%PDF-` dans ses 1024 premiers octets (EDI-29).
 fn validate_pdf_header_and_regular_file(path: &Path) -> Result<(), String> {
-    let meta = fs::metadata(path).map_err(|_| "Fichier introuvable ou inaccessible.".to_string())?;
+    let meta =
+        fs::metadata(path).map_err(|_| "Fichier introuvable ou inaccessible.".to_string())?;
     if !meta.is_file() {
         return Err("Seuls les fichiers ordinaires sont acceptés.".to_string());
     }
-    let mut file = fs::File::open(path).map_err(|e| format!("Impossible d'ouvrir le fichier: {e}"))?;
+    let mut file =
+        fs::File::open(path).map_err(|e| format!("Impossible d'ouvrir le fichier: {e}"))?;
     let mut head = [0u8; 1024];
-    let n = file.read(&mut head).map_err(|e| format!("Lecture impossible: {e}"))?;
+    let n = file
+        .read(&mut head)
+        .map_err(|e| format!("Lecture impossible: {e}"))?;
     let slice = &head[..n];
     if !slice.windows(5).any(|w| w == b"%PDF-") {
         return Err("Ce fichier ne possède pas d'en-tête PDF valide (%PDF-).".to_string());
@@ -415,10 +419,11 @@ async fn open_pdf(
     let path_str = path.to_string_lossy().to_string();
     let pwd_clone = password.clone();
 
-    let (session, summary) =
-        tauri::async_runtime::spawn_blocking(move || open_document_session(&path_str, pwd_clone.as_deref()))
-            .await
-            .map_err(|e| format!("Erreur interne de tâche: {e}"))??;
+    let (session, summary) = tauri::async_runtime::spawn_blocking(move || {
+        open_document_session(&path_str, pwd_clone.as_deref())
+    })
+    .await
+    .map_err(|e| format!("Erreur interne de tâche: {e}"))??;
 
     let active_info = {
         let mut reg = lock_registry(&state)?;
@@ -510,7 +515,9 @@ async fn save_pdf(
         tauri::async_runtime::spawn_blocking(move || {
             let session = match existing_session {
                 Some(s) => s,
-                None => open_document_session(&engine_req.source_path, source_password.as_deref())?.0,
+                None => {
+                    open_document_session(&engine_req.source_path, source_password.as_deref())?.0
+                }
             };
             save_document_from_session(&session, engine_req)
         })
@@ -657,22 +664,33 @@ async fn extract_pages(
     let res = tauri::async_runtime::spawn_blocking(move || {
         let doc = match cached_doc {
             Some(d) => d,
-            None => open_document_session(&src_str, source_password.as_deref())?.0.doc,
+            None => {
+                open_document_session(&src_str, source_password.as_deref())?
+                    .0
+                    .doc
+            }
         };
-        extract_pages_from_doc(&doc, &src_str, &ranges, &mode_clone, &tgt_str, |cur, tot| {
-            let _ = app_clone.emit(
-                "editpdf:progress",
-                ProgressPayload {
-                    stage: if mode_clone == "split" {
-                        format!("Découpage page {cur}/{tot}…")
-                    } else {
-                        "Extraction des pages…".to_string()
+        extract_pages_from_doc(
+            &doc,
+            &src_str,
+            &ranges,
+            &mode_clone,
+            &tgt_str,
+            |cur, tot| {
+                let _ = app_clone.emit(
+                    "editpdf:progress",
+                    ProgressPayload {
+                        stage: if mode_clone == "split" {
+                            format!("Découpage page {cur}/{tot}…")
+                        } else {
+                            "Extraction des pages…".to_string()
+                        },
+                        current: cur,
+                        total: tot,
                     },
-                    current: cur,
-                    total: tot,
-                },
-            );
-        })
+                );
+            },
+        )
     })
     .await
     .map_err(|e| format!("Erreur interne de tâche: {e}"))??;
@@ -980,7 +998,8 @@ fn handle_dropped_paths(window: &Window, paths: Vec<PathBuf>) {
                     }
                 }
             }
-        } else if matches!(ext.as_str(), "png" | "jpg" | "jpeg" | "webp") && image_candidate.is_none()
+        } else if matches!(ext.as_str(), "png" | "jpg" | "jpeg" | "webp")
+            && image_candidate.is_none()
         {
             let mime = match ext.as_str() {
                 "png" => "image/png",
@@ -1220,7 +1239,9 @@ mod lib_tests {
     fn test_window_geometry_visibility_and_serde() {
         let monitors = vec![(0, 0, 1920, 1080)];
         assert!(is_rect_visible_on_monitors(100, 100, 1280, 840, &monitors));
-        assert!(!is_rect_visible_on_monitors(3000, 100, 1280, 840, &monitors));
+        assert!(!is_rect_visible_on_monitors(
+            3000, 100, 1280, 840, &monitors
+        ));
         assert!(!is_rect_visible_on_monitors(100, 100, 200, 200, &monitors));
 
         let g = WindowGeometry {

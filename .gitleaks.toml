@@ -1,0 +1,4 @@
+title = "Gitleaks configuration for EditPDF"
+
+[extend]
+useDefault = true
