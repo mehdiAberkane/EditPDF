@@ -4,6 +4,8 @@
   "description": "Permissions minimales pour EditPDF (dialogues gérés côté Rust)",
   "windows": ["main"],
   "permissions": [
-    "core:default"
+    "core:default",
+    "core:window:allow-close",
+    "core:window:allow-destroy"
   ]
 }
